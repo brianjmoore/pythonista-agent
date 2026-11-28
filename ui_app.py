@@ -1,0 +1,1661 @@
+import difflib
+import html
+import json
+import os
+import sys
+import threading
+import urllib.parse
+
+_AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _AGENT_DIR not in sys.path:
+    sys.path.insert(0, _AGENT_DIR)
+
+import ui
+import console
+import dialogs
+import clipboard
+import editor
+import markdown2
+from pygments.formatters import HtmlFormatter
+
+try:
+    from objc_util import ObjCClass, ObjCInstance, sel
+    _HAS_OBJC = True
+except ImportError:
+    _HAS_OBJC = False
+
+from api import (
+    AgentSession,
+    PROVIDER_MODELS,
+    fetch_provider_models,
+    get_api_key,
+    set_api_key,
+)
+from engine import TurnCallbacks, persist_session, run_turn
+from sessions import (
+    delete_session,
+    find_session,
+    format_relative_time,
+    list_sessions,
+    load_session_file,
+)
+from tools import (
+    DOCUMENTS_ROOT,
+    format_workspace_path,
+    get_workspace_root,
+    safe_path,
+    set_workspace_root,
+)
+
+
+# ---------------------------------------------------------------------------
+# Theme & HTML / Markdown Rendering
+# ---------------------------------------------------------------------------
+
+def _is_dark_mode() -> bool:
+    try:
+        return ui.get_ui_style() == "dark"
+    except Exception:
+        return False
+
+
+def _theme_colors(dark: bool) -> dict:
+    if dark:
+        return {
+            "bg": "#111317",
+            "bar_bg": "#181b21",
+            "surface": "#1e222a",
+            "border": "#2d333f",
+            "text": "#e6eaf0",
+            "muted": "#9aa4b2",
+            "accent": "#4c9aff",
+            "danger": "#ef5350",
+            "success": "#3fb950",
+            "user_bg": "#1d3557",
+            "user_border": "#2b4c7e",
+            "asst_bg": "#1a1e26",
+            "tool_bg": "#151922",
+            "pill_bg": "#252b36",
+            "input_bg": "#1e222a",
+            "pygments_style": "monokai",
+        }
+    return {
+        "bg": "#f5f7fa",
+        "bar_bg": "#ffffff",
+        "surface": "#ffffff",
+        "border": "#dce1e8",
+        "text": "#1a202c",
+        "muted": "#5c6675",
+        "accent": "#007aff",
+        "danger": "#d93025",
+        "success": "#1e8e3e",
+        "user_bg": "#e7f1ff",
+        "user_border": "#bfd7ff",
+        "asst_bg": "#ffffff",
+        "tool_bg": "#f0f3f8",
+        "pill_bg": "#edf1f7",
+        "input_bg": "#f8f9fb",
+        "pygments_style": "default",
+    }
+
+
+_MD_EXTRAS = [
+    "fenced-code-blocks",
+    "tables",
+    "code-friendly",
+    "strike",
+    "cuddled-lists",
+]
+
+
+def render_markdown_html(text: str) -> str:
+    """Converts Markdown text to syntax-highlighted HTML offline using markdown2 + Pygments."""
+    if not text:
+        return ""
+    try:
+        return markdown2.markdown(text, extras=_MD_EXTRAS)
+    except Exception:
+        return f"<p>{html.escape(text).replace(chr(10), '<br>')}</p>"
+
+
+def _render_patch_diff_html(search_text: str, replace_text: str) -> str:
+    old_lines = (search_text or "").splitlines()
+    new_lines = (replace_text or "").splitlines()
+    diff = list(difflib.unified_diff(old_lines, new_lines, lineterm="", n=2))
+    if not diff:
+        return "<div class='diff-empty'>(no visible diff)</div>"
+    rows = []
+    for line in diff[2:]:  # skip --- / +++
+        esc = html.escape(line)
+        if line.startswith("+"):
+            rows.append(f"<div class='diff-add'>{esc}</div>")
+        elif line.startswith("-"):
+            rows.append(f"<div class='diff-del'>{esc}</div>")
+        elif line.startswith("@@"):
+            rows.append(f"<div class='diff-hunk'>{esc}</div>")
+        else:
+            rows.append(f"<div class='diff-ctx'>{esc}</div>")
+    return f"<div class='diff-box'>{''.join(rows)}</div>"
+
+
+def _format_tool_args_html(name: str, args: dict) -> str:
+    if not isinstance(args, dict) or not args:
+        return ""
+    if name == "patch_local_file":
+        return _render_patch_diff_html(args.get("search_text", ""), args.get("replace_text", ""))
+    if name == "run_python_code":
+        code = args.get("code", "")
+        return render_markdown_html(f"```python\n{code}\n```")
+    if name == "write_local_file":
+        content = args.get("content", "")
+        preview = content if len(content) <= 1200 else content[:1200] + "\n... (truncated)"
+        return f"<pre class='tool-pre'>{html.escape(preview)}</pre>"
+    pretty = json.dumps(args, indent=2, ensure_ascii=False)
+    if len(pretty) > 1000:
+        pretty = pretty[:1000] + "\n..."
+    return f"<pre class='tool-pre'>{html.escape(pretty)}</pre>"
+
+
+def _format_tool_result_html(name: str, result, is_error: bool) -> str:
+    if isinstance(result, str):
+        text = result if len(result) <= 2000 else result[:2000] + "\n... (truncated)"
+        return f"<pre class='tool-pre {'tool-err-pre' if is_error else ''}'>{html.escape(text)}</pre>"
+    if isinstance(result, dict):
+        parts = []
+        if result.get("editor_synced"):
+            parts.append("<div class='sync-note'>Mirrored into active editor buffer</div>")
+        if result.get("message"):
+            parts.append(f"<div class='tool-msg'>{html.escape(str(result['message']))}</div>")
+        if result.get("stdout"):
+            parts.append(
+                "<div class='tool-label'>stdout</div>"
+                f"<pre class='tool-pre'>{html.escape(str(result['stdout'])[:2500])}</pre>"
+            )
+        if result.get("stderr"):
+            parts.append(
+                "<div class='tool-label'>stderr</div>"
+                f"<pre class='tool-pre tool-err-pre'>{html.escape(str(result['stderr'])[:2500])}</pre>"
+            )
+        if result.get("traceback"):
+            parts.append(
+                "<div class='tool-label'>traceback</div>"
+                f"<pre class='tool-pre tool-err-pre'>{html.escape(str(result['traceback'])[:2500])}</pre>"
+            )
+        if result.get("items") is not None:
+            items = result["items"]
+            parts.append(f"<pre class='tool-pre'>{html.escape(', '.join(items[:80]))}</pre>")
+        if result.get("file_content") is not None and not parts:
+            fc = result["file_content"]
+            lines = fc.splitlines()
+            parts.append(f"<div class='tool-msg'>Read {len(lines)} lines ({len(fc)} chars)</div>")
+        if parts:
+            return "".join(parts)
+        pretty = json.dumps(result, indent=2, ensure_ascii=False)
+        if len(pretty) > 1500:
+            pretty = pretty[:1500] + "\n..."
+        return f"<pre class='tool-pre'>{html.escape(pretty)}</pre>"
+    return f"<pre class='tool-pre'>{html.escape(str(result)[:1500])}</pre>"
+
+
+def _tool_summary_label(name: str, args: dict) -> tuple:
+    """Returns (display_title, openable_filepath_or_None)."""
+    if not isinstance(args, dict):
+        return name, None
+    fp = args.get("filepath")
+    if fp and name in ("read_local_file", "write_local_file", "patch_local_file", "run_python_script"):
+        return f"{name} · {fp}", fp
+    if name == "list_directory":
+        dp = args.get("dirpath", ".")
+        return f"list_directory · {dp}", None
+    if name == "read_skill":
+        return f"read_skill · {args.get('path', '')}", None
+    if name == "list_skill_files":
+        sk = args.get("skill") or "all"
+        return f"list_skill_files · {sk}", None
+    return name, None
+
+
+def build_shell_html(dark: bool) -> str:
+    c = _theme_colors(dark)
+    try:
+        pyg_css = HtmlFormatter(style=c["pygments_style"]).get_style_defs(".codehilite")
+    except Exception:
+        pyg_css = ""
+
+    diff_add_bg = "rgba(63,185,80,0.16)" if dark else "rgba(30,142,62,0.12)"
+    diff_del_bg = "rgba(239,83,80,0.16)" if dark else "rgba(217,48,37,0.12)"
+    code_bg = "#0d1016" if dark else "#f2f4f8"
+    code_hdr = "#1b202b" if dark else "#e6eaf0"
+
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<style>
+  :root {{
+    color-scheme: {'dark' if dark else 'light'};
+  }}
+  * {{ box-sizing: border-box; -webkit-tap-highlight-color: transparent; }}
+  html, body {{
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    background: {c['bg']};
+    color: {c['text']};
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    font-size: 15px;
+    line-height: 1.5;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+  }}
+  #chat {{
+    padding: 12px 12px 24px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }}
+  .empty-state {{
+    text-align: center;
+    color: {c['muted']};
+    padding: 40px 20px;
+    font-size: 14px;
+  }}
+  .empty-state h3 {{
+    margin: 0 0 8px 0;
+    color: {c['text']};
+    font-size: 17px;
+  }}
+  .msg {{
+    border-radius: 12px;
+    padding: 10px 13px;
+    border: 1px solid {c['border']};
+    max-width: 100%;
+  }}
+  .msg-user {{
+    background: {c['user_bg']};
+    border-color: {c['user_border']};
+    align-self: flex-end;
+    max-width: 90%;
+  }}
+  .msg-asst {{
+    background: {c['asst_bg']};
+    align-self: stretch;
+  }}
+  .msg-role {{
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: {c['muted']};
+    margin-bottom: 4px;
+  }}
+  .msg-body p:first-child {{ margin-top: 0; }}
+  .msg-body p:last-child {{ margin-bottom: 0; }}
+  .msg-body ul, .msg-body ol {{
+    padding-left: 20px;
+    margin: 6px 0;
+  }}
+  .msg-body h1, .msg-body h2, .msg-body h3, .msg-body h4 {{
+    margin: 10px 0 6px 0;
+    line-height: 1.3;
+  }}
+  .msg-body h1 {{ font-size: 18px; }}
+  .msg-body h2 {{ font-size: 16.5px; }}
+  .msg-body h3 {{ font-size: 15.5px; }}
+  .msg-body blockquote {{
+    margin: 6px 0;
+    padding: 4px 10px;
+    border-left: 3px solid {c['accent']};
+    color: {c['muted']};
+  }}
+  .msg-body code {{
+    font-family: Menlo, "SF Mono", monospace;
+    font-size: 13px;
+    background: {code_bg};
+    padding: 1px 5px;
+    border-radius: 4px;
+  }}
+  .code-wrap {{
+    margin: 8px 0;
+    border: 1px solid {c['border']};
+    border-radius: 8px;
+    overflow: hidden;
+    background: {code_bg};
+  }}
+  .code-hdr {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 4px 8px;
+    background: {code_hdr};
+    border-bottom: 1px solid {c['border']};
+    font-size: 11px;
+    color: {c['muted']};
+  }}
+  .copy-btn, .open-btn {{
+    border: 1px solid {c['border']};
+    background: {c['surface']};
+    color: {c['accent']};
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+  }}
+  .code-wrap pre {{
+    margin: 0;
+    padding: 9px 10px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    font-family: Menlo, "SF Mono", monospace;
+    font-size: 12.5px;
+    line-height: 1.45;
+    background: transparent !important;
+  }}
+  .code-wrap code {{
+    background: transparent;
+    padding: 0;
+    font-size: 12.5px;
+  }}
+  table {{
+    border-collapse: collapse;
+    width: 100%;
+    margin: 8px 0;
+    font-size: 13px;
+    display: block;
+    overflow-x: auto;
+  }}
+  th, td {{
+    border: 1px solid {c['border']};
+    padding: 5px 8px;
+    text-align: left;
+  }}
+  th {{
+    background: {c['pill_bg']};
+    font-weight: 600;
+  }}
+
+  /* Tool call cards */
+  details.tool-card {{
+    background: {c['tool_bg']};
+    border: 1px solid {c['border']};
+    border-radius: 10px;
+    padding: 7px 10px;
+    font-size: 13px;
+  }}
+  details.tool-card summary {{
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    font-family: Menlo, "SF Mono", monospace;
+    font-size: 12.5px;
+  }}
+  details.tool-card summary::-webkit-details-marker {{ display: none; }}
+  .tool-dot {{
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: #f59e0b;
+  }}
+  .tool-dot.running {{
+    animation: pulse 1.1s infinite ease-in-out;
+  }}
+  .tool-dot.ok {{ background: {c['success']}; }}
+  .tool-dot.err {{ background: {c['danger']}; }}
+  @keyframes pulse {{
+    0%, 100% {{ opacity: 0.35; transform: scale(0.9); }}
+    50% {{ opacity: 1; transform: scale(1.15); }}
+  }}
+  .tool-title {{
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }}
+  .tool-meta {{
+    font-size: 11px;
+    color: {c['muted']};
+    flex-shrink: 0;
+  }}
+  .tool-body {{
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid {c['border']};
+  }}
+  .tool-label {{
+    font-size: 11px;
+    font-weight: 600;
+    color: {c['muted']};
+    margin: 6px 0 3px 0;
+    text-transform: uppercase;
+  }}
+  .tool-msg {{
+    font-size: 12.5px;
+    color: {c['muted']};
+    margin: 4px 0;
+  }}
+  .sync-note {{
+    display: inline-block;
+    font-size: 11px;
+    color: {c['success']};
+    background: {diff_add_bg};
+    padding: 2px 7px;
+    border-radius: 5px;
+    margin-bottom: 5px;
+    font-weight: 600;
+  }}
+  .tool-pre {{
+    margin: 4px 0;
+    padding: 7px 9px;
+    background: {code_bg};
+    border-radius: 6px;
+    overflow-x: auto;
+    font-family: Menlo, "SF Mono", monospace;
+    font-size: 12px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+  }}
+  .tool-err-pre {{
+    border: 1px solid {c['danger']};
+  }}
+  .diff-box {{
+    font-family: Menlo, "SF Mono", monospace;
+    font-size: 12px;
+    border-radius: 6px;
+    overflow-x: auto;
+    border: 1px solid {c['border']};
+    background: {code_bg};
+    margin: 4px 0;
+  }}
+  .diff-add, .diff-del, .diff-ctx, .diff-hunk {{
+    padding: 1px 8px;
+    white-space: pre;
+  }}
+  .diff-add {{ background: {diff_add_bg}; color: {c['success']}; }}
+  .diff-del {{ background: {diff_del_bg}; color: {c['danger']}; }}
+  .diff-hunk {{ color: {c['accent']}; font-weight: 600; }}
+  .diff-ctx {{ color: {c['muted']}; }}
+
+  /* Notices & Working bar */
+  .notice {{
+    font-size: 13px;
+    padding: 7px 11px;
+    border-radius: 8px;
+    border: 1px solid {c['border']};
+    background: {c['pill_bg']};
+    color: {c['muted']};
+  }}
+  .notice.warn {{ border-color: #f59e0b; color: #f59e0b; }}
+  .notice.err {{ border-color: {c['danger']}; color: {c['danger']}; }}
+  .notice.ok {{ border-color: {c['success']}; color: {c['success']}; }}
+
+  #working-bar {{
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    margin: 0 12px 16px 12px;
+    border-radius: 10px;
+    background: {c['pill_bg']};
+    border: 1px solid {c['border']};
+    font-size: 13px;
+    color: {c['muted']};
+  }}
+  #working-bar.active {{ display: flex; }}
+
+  {pyg_css}
+</style>
+</head>
+<body>
+<div id="chat"></div>
+<div id="working-bar"><span class="tool-dot running"></span><span id="working-text">Thinking...</span></div>
+
+<script>
+  window.__codeBlocks = [];
+  window.__toolEls = {{}};
+
+  function nearBottom() {{
+    var el = document.documentElement;
+    return (el.scrollHeight - window.scrollY - window.innerHeight) < 120;
+  }}
+
+  function scrollToBottom(force) {{
+    if (force || nearBottom()) {{
+      window.scrollTo(0, document.body.scrollHeight);
+    }}
+  }}
+
+  function removeEmptyState() {{
+    var e = document.getElementById('empty-state');
+    if (e) e.remove();
+  }}
+
+  function enhanceCodeBlocks(container) {{
+    var pres = container.querySelectorAll('pre');
+    for (var i = 0; i < pres.length; i++) {{
+      var pre = pres[i];
+      if (pre.classList.contains('tool-pre') || pre.dataset.enhanced) continue;
+      pre.dataset.enhanced = '1';
+      var parent = pre.parentElement;
+      var target = (parent && parent.classList.contains('codehilite')) ? parent : pre;
+      var raw = pre.innerText || pre.textContent || '';
+      var cid = window.__codeBlocks.length;
+      window.__codeBlocks.push(raw);
+
+      var wrap = document.createElement('div');
+      wrap.className = 'code-wrap';
+      var hdr = document.createElement('div');
+      hdr.className = 'code-hdr';
+      hdr.innerHTML = '<span>code</span><button class="copy-btn" onclick="window.copyCode(' + cid + ')">Copy</button>';
+      target.parentNode.insertBefore(wrap, target);
+      wrap.appendChild(hdr);
+      wrap.appendChild(target);
+    }}
+  }}
+
+  window.copyCode = function(cid) {{
+    window.location.href = 'agent://copy?cid=' + cid;
+  }};
+
+  window.openFile = function(ev, path) {{
+    ev.preventDefault();
+    ev.stopPropagation();
+    window.location.href = 'agent://open?path=' + encodeURIComponent(path);
+  }};
+
+  window.clearChat = function(placeholderHtml) {{
+    window.__codeBlocks = [];
+    window.__toolEls = {{}};
+    var chat = document.getElementById('chat');
+    chat.innerHTML = placeholderHtml || '';
+    scrollToBottom(true);
+  }};
+
+  window.appendUser = function(bodyHtml) {{
+    removeEmptyState();
+    var div = document.createElement('div');
+    div.className = 'msg msg-user';
+    div.innerHTML = '<div class="msg-role">You</div><div class="msg-body">' + bodyHtml + '</div>';
+    document.getElementById('chat').appendChild(div);
+    scrollToBottom(true);
+  }};
+
+  window.appendAssistant = function(bodyHtml) {{
+    removeEmptyState();
+    var div = document.createElement('div');
+    div.className = 'msg msg-asst';
+    div.innerHTML = '<div class="msg-role">Agent</div><div class="msg-body">' + bodyHtml + '</div>';
+    document.getElementById('chat').appendChild(div);
+    enhanceCodeBlocks(div);
+    scrollToBottom(false);
+  }};
+
+  window.appendNotice = function(textHtml, kind) {{
+    removeEmptyState();
+    var div = document.createElement('div');
+    div.className = 'notice ' + (kind || '');
+    div.innerHTML = textHtml;
+    document.getElementById('chat').appendChild(div);
+    scrollToBottom(false);
+  }};
+
+  window.appendToolStart = function(id, title, argsHtml, openPath) {{
+    removeEmptyState();
+    var det = document.createElement('details');
+    det.className = 'tool-card';
+    var openBtn = openPath
+      ? '<button class="open-btn" onclick="window.openFile(event, ' + JSON.stringify(openPath) + ')">Open</button>'
+      : '';
+    det.innerHTML =
+      '<summary>' +
+        '<span class="tool-dot running" data-role="dot"></span>' +
+        '<span class="tool-title">' + title + '</span>' +
+        openBtn +
+        '<span class="tool-meta" data-role="meta">running</span>' +
+      '</summary>' +
+      '<div class="tool-body" data-role="body">' + (argsHtml || '') + '</div>';
+    document.getElementById('chat').appendChild(det);
+    enhanceCodeBlocks(det);
+    window.__toolEls[id] = det;
+    scrollToBottom(false);
+  }};
+
+  window.updateToolEnd = function(id, ok, durationText, resultHtml) {{
+    var det = window.__toolEls[id];
+    if (!det) return;
+    var dot = det.querySelector('[data-role="dot"]');
+    var meta = det.querySelector('[data-role="meta"]');
+    var body = det.querySelector('[data-role="body"]');
+    if (dot) {{
+      dot.className = 'tool-dot ' + (ok ? 'ok' : 'err');
+    }}
+    if (meta) {{
+      meta.textContent = (ok ? 'done · ' : 'error · ') + durationText;
+    }}
+    if (body && resultHtml) {{
+      var resDiv = document.createElement('div');
+      resDiv.innerHTML = resultHtml;
+      body.appendChild(resDiv);
+    }}
+    if (!ok) {{
+      det.open = true;
+    }}
+    scrollToBottom(false);
+  }};
+
+  window.setWorking = function(active, text) {{
+    var bar = document.getElementById('working-bar');
+    var lbl = document.getElementById('working-text');
+    if (active) {{
+      lbl.textContent = text || 'Thinking...';
+      bar.classList.add('active');
+      scrollToBottom(false);
+    }} else {{
+      bar.classList.remove('active');
+    }}
+  }};
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# Helpers for Workspace & Key Prompts
+# ---------------------------------------------------------------------------
+
+def _list_available_dirs(base_dir: str, max_depth: int = 3) -> list:
+    results = ["."]
+    base_dir = os.path.realpath(base_dir)
+    for root, dirs, _ in os.walk(base_dir):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
+        rel_root = os.path.relpath(root, base_dir)
+        depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
+        if depth >= max_depth:
+            dirs[:] = []
+            continue
+        for d in dirs:
+            rel_path = d if rel_root == "." else os.path.join(rel_root, d)
+            results.append(rel_path)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Native Sessions Table View
+# ---------------------------------------------------------------------------
+
+class SessionsListView(ui.View):
+    def __init__(self, current_session_id: str, on_select, on_new, on_delete=None):
+        super().__init__()
+        self.name = "Sessions"
+        self.current_session_id = current_session_id
+        self.on_select = on_select
+        self.on_new = on_new
+        self.on_delete = on_delete
+        self.sessions = list_sessions()
+
+        dark = _is_dark_mode()
+        self.colors = _theme_colors(dark)
+        self.background_color = self.colors["bg"]
+
+        self.right_button_items = [
+            ui.ButtonItem(title="+ New", action=self._tapped_new),
+        ]
+
+        self.table = ui.TableView(frame=self.bounds, flex="WH")
+        self.table.background_color = self.colors["bg"]
+        self.table.row_height = 60
+        self.table.data_source = self
+        self.table.delegate = self
+        self.add_subview(self.table)
+
+    def _tapped_new(self, sender):
+        if self.navigation_view:
+            self.navigation_view.pop_view()
+        if self.on_new:
+            self.on_new()
+
+    def tableview_number_of_sections(self, tv):
+        return 1
+
+    def tableview_number_of_rows(self, tv, section):
+        return len(self.sessions)
+
+    def tableview_cell_for_row(self, tv, section, row):
+        meta = self.sessions[row]
+        cell = ui.TableViewCell("subtitle")
+        cell.background_color = self.colors["surface"]
+        is_current = meta.get("id") == self.current_session_id
+        title = (meta.get("title") or meta.get("id") or "Untitled").replace("\n", " ").strip()
+        cell.text_label.text = ("● " + title) if is_current else title
+        cell.text_label.text_color = self.colors["accent"] if is_current else self.colors["text"]
+        cell.text_label.font = ("<system-bold>" if is_current else "<system>", 15)
+
+        turns = meta.get("turn_count", 0)
+        turn_label = "1 turn" if turns == 1 else f"{turns} turns"
+        when = format_relative_time(meta.get("updated_at"))
+        ws = meta.get("workspace_label") or ""
+        prov = meta.get("provider", "gemini")
+        cell.detail_text_label.text = f"{prov} · {turn_label} · {when}" + (f" · {ws}" if ws else "")
+        cell.detail_text_label.text_color = self.colors["muted"]
+        cell.detail_text_label.font = ("<system>", 12)
+        cell.accessory_type = "checkmark" if is_current else "disclosure_indicator"
+        return cell
+
+    def tableview_can_delete(self, tv, section, row):
+        return True
+
+    def tableview_delete(self, tv, section, row):
+        meta = self.sessions[row]
+        sid = meta.get("id")
+        delete_session(sid)
+        del self.sessions[row]
+        tv.delete_rows([row])
+        if self.on_delete:
+            self.on_delete(sid)
+
+    def tableview_did_select(self, tv, section, row):
+        meta = self.sessions[row]
+        if self.navigation_view:
+            self.navigation_view.pop_view()
+        if self.on_select:
+            self.on_select(meta)
+
+
+# ---------------------------------------------------------------------------
+# WebView & TextView Delegates
+# ---------------------------------------------------------------------------
+
+class _WebDelegate:
+    def __init__(self, owner):
+        self.owner = owner
+
+    def webview_did_finish_load(self, wv):
+        self.owner._on_web_ready()
+
+    def webview_should_start_load(self, wv, url, nav_type):
+        if url.startswith("agent://"):
+            self.owner._handle_web_action(url)
+            return False
+        return True
+
+
+class _ComposerDelegate:
+    def __init__(self, owner):
+        self.owner = owner
+
+    def textview_did_change(self, tv):
+        self.owner._on_composer_changed()
+
+
+# ---------------------------------------------------------------------------
+# Main Hybrid Chat View
+# ---------------------------------------------------------------------------
+
+class AgentChatView(ui.View):
+    def __init__(self, session: AgentSession, initial_resume_notice: str = None):
+        super().__init__()
+        self.session = session
+        self.dark = _is_dark_mode()
+        self.colors = _theme_colors(self.dark)
+        self.background_color = self.colors["bg"]
+
+        self._web_ready = False
+        self._html_loaded = False
+        self._js_queue = []
+        self._working = False
+        self._cancel_event = None
+        self._kb_height = 0.0
+        self._composer_height = 42.0
+
+        # Title-bar items
+        self.left_button_items = [
+            ui.ButtonItem(title="✕", action=self._close_app),
+            ui.ButtonItem(title="Sessions", action=self._open_sessions),
+        ]
+        self.right_button_items = [
+            ui.ButtonItem(title="•••", action=self._open_menu),
+            ui.ButtonItem(title="+", action=self._new_chat),
+        ]
+
+        # Context header bar (Model pill | Workspace pill | Spinner)
+        self.ctx_bar = ui.View(background_color=self.colors["bar_bg"])
+        self.ctx_border = ui.View(background_color=self.colors["border"])
+        self.ctx_bar.add_subview(self.ctx_border)
+
+        self.model_btn = ui.Button(
+            font=("<system-bold>", 12),
+            tint_color=self.colors["accent"],
+            background_color=self.colors["pill_bg"],
+            corner_radius=7,
+            action=self._pick_provider_or_model,
+        )
+        self.ws_btn = ui.Button(
+            font=("<system>", 12),
+            tint_color=self.colors["text"],
+            background_color=self.colors["pill_bg"],
+            corner_radius=7,
+            action=self._pick_workspace,
+        )
+        self.spinner = ui.ActivityIndicator(
+            style=(
+                ui.ACTIVITY_INDICATOR_STYLE_WHITE
+                if self.dark
+                else ui.ACTIVITY_INDICATOR_STYLE_GRAY
+            ),
+            hides_when_stopped=True,
+        )
+        self.ctx_bar.add_subview(self.model_btn)
+        self.ctx_bar.add_subview(self.ws_btn)
+        self.ctx_bar.add_subview(self.spinner)
+        self.add_subview(self.ctx_bar)
+
+        # WebView transcript
+        self.webview = ui.WebView(background_color=self.colors["bg"])
+        self.webview.scales_page_to_fit = False
+        self.webview.delegate = _WebDelegate(self)
+        self.add_subview(self.webview)
+
+        # Bottom composer bar
+        self.composer_bar = ui.View(background_color=self.colors["bar_bg"])
+        self.composer_border = ui.View(background_color=self.colors["border"])
+        self.composer_bar.add_subview(self.composer_border)
+
+        self.input_tv = ui.TextView(
+            font=("<system>", 15),
+            text_color=self.colors["text"],
+            background_color=self.colors["input_bg"],
+            border_color=self.colors["border"],
+            border_width=1,
+            corner_radius=10,
+            auto_content_inset=False,
+        )
+        self.input_tv.delegate = _ComposerDelegate(self)
+
+        self.placeholder_lbl = ui.Label(
+            text="Message agent or /command...",
+            font=("<system>", 15),
+            text_color=self.colors["muted"],
+            touch_enabled=False,
+        )
+
+        self.send_btn = ui.Button(
+            title="Send",
+            font=("<system-bold>", 14),
+            tint_color="white",
+            background_color=self.colors["accent"],
+            corner_radius=10,
+            action=self._tapped_send_or_stop,
+        )
+
+        self.composer_bar.add_subview(self.input_tv)
+        self.composer_bar.add_subview(self.placeholder_lbl)
+        self.composer_bar.add_subview(self.send_btn)
+        self.add_subview(self.composer_bar)
+
+        self._refresh_header()
+        self._render_session_history(initial_notice=initial_resume_notice)
+
+    # --- Layout & Keyboard ---
+
+    def _get_bottom_safe_inset(self) -> float:
+        """Returns the bottom safe-area inset (e.g. ~34pt for Face ID home indicator)."""
+        if not _HAS_OBJC:
+            return 0.0
+        try:
+            objc_view = ObjCInstance(self)
+            if objc_view.respondsToSelector_(sel("safeAreaInsets")):
+                ins = objc_view.safeAreaInsets()
+                if ins.bottom and ins.bottom > 0:
+                    return float(ins.bottom)
+            app = ObjCClass("UIApplication").sharedApplication()
+            win = app.keyWindow()
+            if not win:
+                wins = app.windows()
+                if wins and len(wins) > 0:
+                    win = wins[0]
+            if win and win.respondsToSelector_(sel("safeAreaInsets")):
+                ins = win.safeAreaInsets()
+                return float(ins.bottom or 0.0)
+        except Exception:
+            pass
+        return 0.0
+
+    def layout(self):
+        w, h = self.width, self.height
+        if w <= 0 or h <= 0:
+            return
+
+        ctx_h = 38
+        self.ctx_bar.frame = (0, 0, w, ctx_h)
+        self.ctx_border.frame = (0, ctx_h - 0.5, w, 0.5)
+
+        spin_w = 24 if self._working else 0
+        pad = 8
+        avail = max(40, w - pad * 3 - (spin_w + (6 if spin_w else 0)))
+        model_w = min(max(115, avail * 0.42), 210)
+        ws_w = max(60, avail - model_w)
+
+        self.model_btn.frame = (pad, 6, model_w, 26)
+        self.ws_btn.frame = (pad + model_w + pad, 6, ws_w, 26)
+        if self._working:
+            self.spinner.frame = (w - pad - 22, 7, 22, 22)
+
+        bottom_safe = 0.0 if self._kb_height > 0 else self._get_bottom_safe_inset()
+        comp_bar_h = self._composer_height + 16 + bottom_safe
+        bottom_y = max(ctx_h + 60, h - self._kb_height)
+        comp_y = bottom_y - comp_bar_h
+
+        self.webview.frame = (0, ctx_h, w, max(40, comp_y - ctx_h))
+        self.composer_bar.frame = (0, comp_y, w, comp_bar_h)
+        self.composer_border.frame = (0, 0, w, 0.5)
+
+        btn_w = 64
+        tv_w = max(80, w - pad * 3 - btn_w)
+        self.input_tv.frame = (pad, 8, tv_w, self._composer_height)
+        self.placeholder_lbl.frame = (pad + 7, 8, tv_w - 14, 34)
+        self.send_btn.frame = (pad + tv_w + pad, 8 + self._composer_height - 38, btn_w, 38)
+
+        if not self._html_loaded and self.webview.width > 100:
+            self._html_loaded = True
+            self.webview.load_html(build_shell_html(self.dark))
+
+    def keyboard_frame_did_change(self, frame):
+        # `frame` is in screen coordinates: (x, y, w, h)
+        if not frame or frame[3] <= 0:
+            new_kb = 0.0
+        else:
+            screen_h = ui.get_screen_size()[1]
+            # Overlap from bottom of screen
+            overlap = max(0.0, screen_h - frame[1])
+            new_kb = overlap
+        if abs(new_kb - self._kb_height) > 1.0:
+            self._kb_height = new_kb
+            ui.animate(self.layout, duration=0.22)
+            self._eval_js("window.scrollTo(0, document.body.scrollHeight);")
+
+    def get_key_commands(self):
+        return [
+            {"input": "\r", "modifiers": "cmd", "title": "Send Message"},
+            {"input": "N", "modifiers": "cmd", "title": "New Chat"},
+            {"input": "O", "modifiers": "cmd", "title": "Sessions"},
+            {"input": "esc", "modifiers": "", "title": "Dismiss Keyboard"},
+        ]
+
+    def key_command(self, sender):
+        inp = sender.get("input")
+        mods = sender.get("modifiers", "")
+        if inp == "\r" and "cmd" in mods:
+            if not self._working:
+                self._tapped_send_or_stop(None)
+        elif inp == "N" and "cmd" in mods:
+            self._new_chat(None)
+        elif inp == "O" and "cmd" in mods:
+            self._open_sessions(None)
+        elif inp == "esc":
+            self.input_tv.end_editing()
+
+    def will_close(self):
+        if self._cancel_event:
+            self._cancel_event.set()
+        if self.session.turn_count > 0:
+            persist_session(self.session)
+
+    def _close_app(self, sender):
+        self.will_close()
+        if self.navigation_view:
+            self.navigation_view.close()
+        else:
+            self.close()
+
+    # --- Header & Composer Helpers ---
+
+    def _refresh_header(self):
+        title = self.session.display_title
+        if len(title) > 22:
+            title = title[:21] + "…"
+        self.name = title or "Agent"
+        model_label = self.session.active_model_label
+        if len(model_label) > 24:
+            model_label = model_label[:23] + "…"
+        self.model_btn.title = f"{model_label} ▾"
+
+        ws_label = format_workspace_path()
+        if len(ws_label) > 28:
+            ws_label = "…" + ws_label[-27:]
+        self.ws_btn.title = f"{ws_label} ▾"
+
+    def _on_composer_changed(self):
+        txt = self.input_tv.text or ""
+        self.placeholder_lbl.hidden = bool(txt)
+        lines = max(1, txt.count("\n") + 1)
+        # Approximate wrap lines for narrow screens
+        est_chars = max(20, int((self.input_tv.width or 240) / 8.5))
+        wrapped = sum(max(1, (len(line) + est_chars - 1) // est_chars) for line in txt.split("\n"))
+        target_lines = min(5, max(lines, wrapped))
+        target_h = float(max(38, min(116, 18 + target_lines * 20)))
+        if abs(target_h - self._composer_height) > 2:
+            self._composer_height = target_h
+            self.layout()
+
+    def _set_working(self, active: bool, status: str = ""):
+        self._working = active
+        if active:
+            self.spinner.start()
+            self.send_btn.title = "Stop"
+            self.send_btn.background_color = self.colors["danger"]
+            self._eval_js(f"window.setWorking(true, {json.dumps(status or 'Thinking...')});")
+        else:
+            self.spinner.stop()
+            self.send_btn.title = "Send"
+            self.send_btn.background_color = self.colors["accent"]
+            self._eval_js("window.setWorking(false, '');")
+        self.layout()
+
+    # --- WebView Bridge ---
+
+    def _on_web_ready(self):
+        self._web_ready = True
+        pending = self._js_queue[:]
+        self._js_queue.clear()
+        for js in pending:
+            try:
+                self.webview.eval_js(js)
+            except Exception:
+                pass
+
+    def _eval_js(self, js: str):
+        if not self._web_ready:
+            self._js_queue.append(js)
+            return
+        try:
+            self.webview.eval_js(js)
+        except Exception:
+            pass
+
+    def _ui(self, fn):
+        ui.delay(fn, 0)
+
+    def _handle_web_action(self, url: str):
+        parsed = urllib.parse.urlparse(url)
+        action = parsed.netloc
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if action == "copy":
+            cid = qs.get("cid", [""])[0]
+            if cid.isdigit():
+                code = self.webview.eval_js(f"window.__codeBlocks[{int(cid)}] || ''")
+                clipboard.set(code)
+                console.hud_alert("Copied code", "success", 0.9)
+        elif action == "open":
+            rel_path = qs.get("path", [""])[0]
+            if rel_path:
+                try:
+                    abs_path = safe_path(rel_path)
+                    if os.path.isfile(abs_path):
+                        editor.open_file(abs_path)
+                        console.hud_alert(f"Opened {os.path.basename(abs_path)}", "success", 0.9)
+                    else:
+                        console.hud_alert("File not found", "error", 1.0)
+                except Exception as e:
+                    console.hud_alert(str(e)[:40], "error", 1.2)
+
+    # --- Rendering History ---
+
+    def _render_session_history(self, initial_notice: str = None):
+        empty_html = (
+            "<div id='empty-state' class='empty-state'>"
+            "<h3>Pythonista Coding Agent</h3>"
+            f"<div>Workspace: <code>{html.escape(format_workspace_path())}</code></div>"
+            "<div style='margin-top:6px'>Ask a question, edit files, or type <code>/help</code>.</div>"
+            "</div>"
+        )
+        self._eval_js(f"window.clearChat({json.dumps(empty_html)});")
+        if initial_notice:
+            self._eval_js(f"window.appendNotice({json.dumps(html.escape(initial_notice))}, 'ok');")
+        for item in self.session.history:
+            role = item.get("role")
+            text = (item.get("text") or "").strip()
+            if not text:
+                continue
+            if role == "user":
+                user_html = html.escape(text).replace("\n", "<br>")
+                self._eval_js(f"window.appendUser({json.dumps(user_html)});")
+            else:
+                asst_html = render_markdown_html(text)
+                self._eval_js(f"window.appendAssistant({json.dumps(asst_html)});")
+
+    # --- Sending / Running Turns ---
+
+    def _tapped_send_or_stop(self, sender):
+        if self._working:
+            if self._cancel_event:
+                self._cancel_event.set()
+                self._eval_js("window.setWorking(true, 'Cancelling...');")
+            return
+
+        raw = (self.input_tv.text or "").strip()
+        if not raw:
+            return
+
+        self.input_tv.text = ""
+        self._composer_height = 42.0
+        self._on_composer_changed()
+        self.input_tv.end_editing()
+
+        if raw.startswith("/"):
+            self._handle_slash_command_bg(raw)
+            return
+
+        self._start_turn_bg(raw)
+
+    @ui.in_background
+    def _ensure_api_key_bg(self, provider: str) -> bool:
+        if get_api_key(provider, required=False):
+            return True
+        try:
+            key = console.password_alert(
+                f"{provider.capitalize()} API Key",
+                f"Enter your {provider} API key:",
+            )
+        except Exception:
+            key = ""
+        if key and key.strip():
+            set_api_key(provider, key.strip())
+            self._ui(lambda: self._eval_js(
+                f"window.appendNotice({json.dumps(f'Saved API key for {provider} in keychain.')}, 'ok');"
+            ))
+            return True
+        self._ui(lambda: self._eval_js(
+            f"window.appendNotice({json.dumps(f'No API key set for {provider}. Use Menu → API Keys or /key {provider}.')}, 'warn');"
+        ))
+        return False
+
+    def _start_turn_bg(self, user_input: str):
+        user_html = html.escape(user_input).replace("\n", "<br>")
+        self._eval_js(f"window.appendUser({json.dumps(user_html)});")
+
+        cancel_ev = threading.Event()
+        self._cancel_event = cancel_ev
+        self._set_working(True, f"Thinking ({self.session.active_model_label})...")
+
+        view = self
+
+        class _UICallbacks(TurnCallbacks):
+            def on_status(self, message: str):
+                view._ui(lambda m=message: view._eval_js(f"window.setWorking(true, {json.dumps(m)});"))
+
+            def on_assistant_text(self, text: str):
+                asst_html = render_markdown_html(text)
+                view._ui(lambda h=asst_html: view._eval_js(f"window.appendAssistant({json.dumps(h)});"))
+
+            def on_tool_start(self, call_id: str, name: str, args: dict):
+                title, open_fp = _tool_summary_label(name, args)
+                args_html = _format_tool_args_html(name, args)
+                view._ui(
+                    lambda cid=call_id, t=html.escape(title), ah=args_html, op=open_fp: view._eval_js(
+                        f"window.appendToolStart({json.dumps(cid)}, {json.dumps(t)}, {json.dumps(ah)}, {json.dumps(op)});"
+                    )
+                )
+
+            def on_tool_end(self, call_id: str, name: str, args: dict, result, is_error: bool, duration: float):
+                dur_text = f"{duration:.2f}s"
+                res_html = _format_tool_result_html(name, result, is_error)
+                view._ui(
+                    lambda cid=call_id, ok=not is_error, dt=dur_text, rh=res_html: view._eval_js(
+                        f"window.updateToolEnd({json.dumps(cid)}, {'true' if ok else 'false'}, {json.dumps(dt)}, {json.dumps(rh)});"
+                    )
+                )
+
+            def on_warning(self, message: str):
+                view._ui(lambda m=message: view._eval_js(
+                    f"window.appendNotice({json.dumps(html.escape(m))}, 'warn');"
+                ))
+
+            def on_error(self, message: str):
+                view._ui(lambda m=message: view._eval_js(
+                    f"window.appendNotice({json.dumps(html.escape(m))}, 'err');"
+                ))
+
+            def on_cancelled(self):
+                view._ui(lambda: view._eval_js(
+                    "window.appendNotice('Stopped — turn cancelled.', 'warn');"
+                ))
+
+            def on_done(self, ok: bool):
+                def _finish():
+                    view._cancel_event = None
+                    view._set_working(False)
+                    view._refresh_header()
+                view._ui(_finish)
+
+        def _worker():
+            if not get_api_key(self.session.provider, required=False):
+                # Prompt on background thread via console.password_alert
+                try:
+                    key = console.password_alert(
+                        f"{self.session.provider.capitalize()} API Key",
+                        f"Enter your {self.session.provider} API key:",
+                    )
+                except Exception:
+                    key = ""
+                if key and key.strip():
+                    set_api_key(self.session.provider, key.strip())
+                else:
+                    self._ui(lambda: (
+                        self._eval_js(
+                            f"window.appendNotice({json.dumps(f'API key required for {self.session.provider}.')}, 'warn');"
+                        ),
+                        self._set_working(False),
+                    ))
+                    return
+            run_turn(self.session, user_input, callbacks=_UICallbacks(), cancel_event=cancel_ev)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    # --- Slash Commands inside UI ---
+
+    @ui.in_background
+    def _handle_slash_command_bg(self, cmd: str):
+        parts = cmd.strip().split()
+        verb = parts[0].lower()
+
+        def notice(msg, kind=""):
+            self._ui(lambda: self._eval_js(
+                f"window.appendNotice({json.dumps(html.escape(msg))}, {json.dumps(kind)});"
+            ))
+
+        if verb == "/help":
+            help_md = (
+                "**Commands** (or use the top buttons):\n"
+                "- `/dir [path]` — change workspace directory\n"
+                "- `/save [name]` — save or rename current session\n"
+                "- `/resume [last|#|name]` — resume a saved session\n"
+                "- `/provider <gemini|anthropic|openai> [model]` — switch provider\n"
+                "- `/model <model_name|auto>` — set model\n"
+                "- `/key <provider> [key]` — save API key to keychain\n"
+                "- `/clear` — start a fresh conversation"
+            )
+            self._ui(lambda: self._eval_js(
+                f"window.appendAssistant({json.dumps(render_markdown_html(help_md))});"
+            ))
+            return
+
+        if verb in ("/dir", "/cd", "/pwd", "/workspace"):
+            _, _, arg = cmd.strip().partition(" ")
+            arg = arg.strip().strip("\"'")
+            if not arg:
+                notice(f"Workspace: {format_workspace_path()}")
+                return
+            try:
+                new_ws = set_workspace_root(arg)
+                self._ui(self._refresh_header)
+                notice(f"Workspace set to: {format_workspace_path(new_ws)}", "ok")
+            except Exception as e:
+                notice(f"Directory error: {e}", "err")
+            return
+
+        if verb == "/save":
+            _, _, name = cmd.strip().partition(" ")
+            name = name.strip().strip("\"'") or None
+            ok, err = persist_session(self.session, name=name)
+            if ok:
+                self._ui(self._refresh_header)
+                notice(f"Saved session '{self.session.display_title}'", "ok")
+            else:
+                notice(f"Save failed: {err}", "err")
+            return
+
+        if verb in ("/resume", "/load"):
+            _, _, q = cmd.strip().partition(" ")
+            q = q.strip().strip("\"'") or "last"
+            data = find_session(q)
+            if not data:
+                notice(f"No saved session matching '{q}'.", "warn")
+                return
+            self._ui(lambda: self._apply_session_data(data))
+            return
+
+        if verb == "/clear":
+            self._ui(lambda: self._new_chat(None))
+            return
+
+        if verb == "/provider":
+            if len(parts) < 2 or parts[1].lower() not in PROVIDER_MODELS:
+                notice(f"Usage: /provider <{'|'.join(PROVIDER_MODELS)}> [model]", "warn")
+                return
+            prov = parts[1].lower()
+            mod = parts[2] if len(parts) >= 3 else None
+            if self.session.turn_count > 0:
+                persist_session(self.session)
+            self.session.set_provider(prov, mod)
+            self._ui(lambda: (
+                self._refresh_header(),
+                self._render_session_history(initial_notice=f"Switched to {self.session.active_model_label} (fresh chat)"),
+            ))
+            return
+
+        if verb == "/model":
+            if len(parts) < 2:
+                notice(f"Active model: {self.session.active_model_label}", "")
+                return
+            arg = parts[1].strip()
+            if arg.lower() in ("auto", "default"):
+                self.session.set_model(None)
+            else:
+                self.session.set_model(arg)
+            self._ui(self._refresh_header)
+            notice(f"Active model: {self.session.active_model_label}", "ok")
+            return
+
+        if verb == "/key":
+            if len(parts) < 2 or parts[1].lower() not in PROVIDER_MODELS:
+                notice(f"Usage: /key <{'|'.join(PROVIDER_MODELS)}> [api_key]", "warn")
+                return
+            prov = parts[1].lower()
+            raw_key = parts[2].strip() if len(parts) >= 3 else ""
+            if not raw_key:
+                try:
+                    raw_key = console.password_alert(f"{prov.capitalize()} API Key", f"Enter your {prov} API key:")
+                except Exception:
+                    raw_key = ""
+            if raw_key:
+                set_api_key(prov, raw_key)
+                notice(f"Saved API key for '{prov}' in keychain.", "ok")
+            else:
+                notice("Cancelled — API key unchanged.", "warn")
+            return
+
+        notice(f"Unknown command '{verb}'. Type /help for commands.", "warn")
+
+    # --- Navigation & Picker Actions ---
+
+    def _open_sessions(self, sender):
+        if self._working:
+            console.hud_alert("Stop current turn first", "error", 1.0)
+            return
+        if self.session.turn_count > 0:
+            persist_session(self.session)
+        sv = SessionsListView(
+            current_session_id=self.session.session_id,
+            on_select=self._resume_from_meta,
+            on_new=lambda: self._new_chat(None),
+        )
+        if self.navigation_view:
+            self.navigation_view.push_view(sv)
+        else:
+            sv.present("sheet")
+
+    def _resume_from_meta(self, meta: dict):
+        try:
+            data = load_session_file(meta["_filepath"])
+            self._apply_session_data(data)
+        except Exception as e:
+            console.hud_alert(f"Load failed: {e}", "error", 1.4)
+
+    def _apply_session_data(self, data: dict):
+        if self.session.turn_count > 0:
+            persist_session(self.session)
+        self.session.load_from_dict(data)
+        saved_ws = data.get("workspace")
+        ws_note = ""
+        if saved_ws and os.path.isdir(saved_ws):
+            try:
+                set_workspace_root(saved_ws)
+            except Exception:
+                pass
+        elif saved_ws:
+            ws_note = " (saved workspace missing)"
+        self._refresh_header()
+        turns = self.session.turn_count
+        turn_lbl = "1 turn" if turns == 1 else f"{turns} turns"
+        self._render_session_history(
+            initial_notice=f"Resumed '{self.session.display_title}' ({turn_lbl}){ws_note}"
+        )
+
+    def _new_chat(self, sender):
+        if self._working:
+            console.hud_alert("Stop current turn first", "error", 1.0)
+            return
+        if self.session.turn_count > 0:
+            persist_session(self.session)
+        self.session.reset()
+        self._refresh_header()
+        self._render_session_history(initial_notice="Started a new conversation.")
+
+    @ui.in_background
+    def _pick_workspace(self, sender):
+        if self._working:
+            console.hud_alert("Stop current turn first", "error", 1.0)
+            return
+        current_ws = get_workspace_root()
+        rel_dirs = _list_available_dirs(DOCUMENTS_ROOT, max_depth=3)
+        items = ["+ Create New Folder..."]
+        if current_ws != DOCUMENTS_ROOT:
+            items.append(".. (Parent directory)")
+        for d in rel_dirs:
+            items.append("~/Documents" if d == "." else f"~/Documents/{d}")
+        choice = dialogs.list_dialog("Select Workspace", items)
+        if not choice:
+            return
+        try:
+            if choice == "+ Create New Folder...":
+                folder = console.input_alert("New Workspace Folder", "Relative to current workspace:", "", "Create").strip()
+                if not folder:
+                    return
+                target = os.path.join(current_ws, folder)
+                os.makedirs(target, exist_ok=True)
+                new_ws = set_workspace_root(target)
+            elif choice.startswith(".."):
+                new_ws = set_workspace_root("..")
+            else:
+                new_ws = set_workspace_root(choice)
+            self._ui(lambda: (
+                self._refresh_header(),
+                self._eval_js(
+                    f"window.appendNotice({json.dumps('Workspace: ' + html.escape(format_workspace_path(new_ws)))}, 'ok');"
+                ),
+            ))
+        except Exception as e:
+            console.hud_alert(str(e)[:45], "error", 1.4)
+
+    @ui.in_background
+    def _pick_provider_or_model(self, sender):
+        if self._working:
+            console.hud_alert("Stop current turn first", "error", 1.0)
+            return
+        options = []
+        for prov in PROVIDER_MODELS:
+            marker = "● " if prov == self.session.provider else "  "
+            has_key = "key set" if get_api_key(prov, required=False) else "no key"
+            options.append(f"{marker}{prov} ({has_key})")
+        options.append("— Set specific model for current provider...")
+        options.append("— Reset model to auto fallback")
+        choice = dialogs.list_dialog("Provider & Model", options)
+        if not choice:
+            return
+
+        if choice.startswith("— Reset"):
+            self.session.set_model(None)
+            self._ui(self._refresh_header)
+            console.hud_alert("Model set to auto", "success", 0.9)
+            return
+
+        if choice.startswith("— Set specific"):
+            defaults = list(PROVIDER_MODELS.get(self.session.provider, []))
+            pick = dialogs.list_dialog(
+                f"Select {self.session.provider} model",
+                ["auto (fallback chain)", "Query live API models..."] + defaults + ["Enter custom model ID..."],
+            )
+            if not pick:
+                return
+            if pick.startswith("auto"):
+                self.session.set_model(None)
+            elif pick.startswith("Query live"):
+                try:
+                    console.show_activity()
+                    live = fetch_provider_models(self.session.provider)
+                except Exception as e:
+                    console.hud_alert(f"Fetch failed: {e}", "error", 1.4)
+                    return
+                finally:
+                    console.hide_activity()
+                picked_live = dialogs.list_dialog(f"Live {self.session.provider} models", live[:50])
+                if not picked_live:
+                    return
+                self.session.set_model(picked_live)
+            elif pick.startswith("Enter custom"):
+                try:
+                    custom = console.input_alert("Custom Model ID", f"Model for {self.session.provider}:").strip()
+                except Exception:
+                    return
+                if not custom:
+                    return
+                self.session.set_model(custom)
+            else:
+                self.session.set_model(pick)
+            self._ui(self._refresh_header)
+            console.hud_alert(self.session.active_model_label, "success", 0.9)
+            return
+
+        # Provider chosen
+        prov = choice.lstrip("● ").split(" (", 1)[0].strip()
+        if prov != self.session.provider:
+            if self.session.turn_count > 0:
+                persist_session(self.session)
+            self.session.set_provider(prov, None)
+            self._ui(lambda: (
+                self._refresh_header(),
+                self._render_session_history(
+                    initial_notice=f"Switched to {self.session.active_model_label} (fresh chat)"
+                ),
+            ))
+            self._ensure_api_key_bg(prov)
+
+    @ui.in_background
+    def _open_menu(self, sender):
+        choice = dialogs.list_dialog(
+            "Agent Menu",
+            [
+                "Rename Session",
+                "Manage API Keys",
+                "Copy Conversation Markdown",
+                "Switch Provider / Model",
+                "Switch Workspace",
+                "New Chat",
+            ],
+        )
+        if not choice:
+            return
+        if choice == "Rename Session":
+            try:
+                new_name = console.input_alert(
+                    "Rename Session",
+                    "Enter a title for this session:",
+                    self.session.name or self.session.display_title,
+                    "Save",
+                ).strip()
+            except Exception:
+                return
+            if new_name:
+                persist_session(self.session, name=new_name)
+                self._ui(self._refresh_header)
+                console.hud_alert("Renamed", "success", 0.9)
+        elif choice == "Manage API Keys":
+            prov = dialogs.list_dialog("Select Provider", list(PROVIDER_MODELS.keys()))
+            if not prov:
+                return
+            try:
+                key = console.password_alert(f"{prov.capitalize()} API Key", f"Enter API key for {prov}:")
+            except Exception:
+                return
+            if key and key.strip():
+                set_api_key(prov, key.strip())
+                console.hud_alert(f"Saved {prov} key", "success", 0.9)
+        elif choice == "Copy Conversation Markdown":
+            lines = [f"# {self.session.display_title}\n"]
+            for item in self.session.history:
+                role = "You" if item.get("role") == "user" else "Agent"
+                lines.append(f"## {role}\n\n{item.get('text', '')}\n")
+            clipboard.set("\n".join(lines))
+            console.hud_alert("Copied transcript", "success", 0.9)
+        elif choice == "Switch Provider / Model":
+            self._pick_provider_or_model(None)
+        elif choice == "Switch Workspace":
+            self._pick_workspace(None)
+        elif choice == "New Chat":
+            self._ui(lambda: self._new_chat(None))
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+def launch_ui(
+    default_provider: str = "gemini",
+    default_model: str = None,
+    initial_dir: str = None,
+    resume: str = None,
+    style: str = None,
+):
+    """Launches the hybrid native + WebView Pythonista Agent UI."""
+    session = AgentSession(provider=default_provider, model=default_model)
+
+    if initial_dir:
+        try:
+            set_workspace_root(initial_dir)
+        except Exception:
+            pass
+    else:
+        try:
+            os.chdir(get_workspace_root())
+        except OSError:
+            pass
+
+    resume_notice = None
+    if resume:
+        if resume in ("--pick", "-p", "pick"):
+            saved = list_sessions()
+            if saved:
+                labels = [
+                    f"{i + 1}. {m.get('title', m.get('id'))} ({format_relative_time(m.get('updated_at'))})"
+                    for i, m in enumerate(saved[:30])
+                ]
+                pick = dialogs.list_dialog("Resume Session", labels)
+                if pick:
+                    idx = labels.index(pick)
+                    data = load_session_file(saved[idx]["_filepath"])
+                    session.load_from_dict(data)
+                    if data.get("workspace") and os.path.isdir(data["workspace"]):
+                        set_workspace_root(data["workspace"])
+                    resume_notice = f"Resumed '{session.display_title}'"
+        else:
+            data = find_session(resume)
+            if data:
+                session.load_from_dict(data)
+                if data.get("workspace") and os.path.isdir(data["workspace"]):
+                    set_workspace_root(data["workspace"])
+                resume_notice = f"Resumed '{session.display_title}'"
+
+    chat_view = AgentChatView(session, initial_resume_notice=resume_notice)
+    nav = ui.NavigationView(chat_view)
+    nav.name = "Pythonista Agent"
+
+    if style is None:
+        # Use 'panel' on iPad-sized screens (sits alongside editor), 'full_screen' on iPhone
+        sw = ui.get_screen_size()[0]
+        style = "panel" if sw >= 700 else "full_screen"
+
+    nav.present(style=style, hide_title_bar=True)
+    return nav
+
+
+if __name__ == "__main__":
+    launch_ui()

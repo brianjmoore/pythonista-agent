@@ -1,0 +1,219 @@
+import json
+import os
+import sys
+import threading
+import time
+import requests
+
+_AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _AGENT_DIR not in sys.path:
+    sys.path.insert(0, _AGENT_DIR)
+
+try:
+    import editor
+    is_pythonista = True
+except ImportError:
+    is_pythonista = False
+
+from sessions import save_session
+from tools import (
+    SKILL_LIB,
+    TOOL_DISPATCH,
+    format_workspace_path,
+    get_workspace_root,
+)
+
+
+def get_active_editor_file(ws_root: str = None) -> str:
+    """Returns the open editor file path relative to `ws_root` if inside the workspace."""
+    ws_root = ws_root or get_workspace_root()
+    if not (is_pythonista and editor.get_path()):
+        return "None"
+    ed_path = os.path.realpath(editor.get_path())
+    ws_real = os.path.realpath(ws_root)
+    try:
+        if os.path.commonpath([ws_real, ed_path]) == ws_real:
+            return os.path.relpath(ed_path, ws_real)
+    except ValueError:
+        pass
+    return f"None (open file '{os.path.basename(ed_path)}' is outside current workspace)"
+
+
+def build_system_prompt(ws_root: str = None) -> str:
+    ws_root = ws_root or get_workspace_root()
+    active_file = get_active_editor_file(ws_root)
+    base_sys_prompt = (
+        "You are an expert Python assistant running inside the Pythonista iOS app. "
+        f"Current workspace root: '{ws_root}' ({format_workspace_path(ws_root)}). "
+        f"Currently open file in editor: '{active_file}'. "
+        "All file and script tools operate relative to the current workspace root and block access outside it. "
+        "Prefer `patch_local_file` for small edits to existing files, `run_python_script` to run workspace files, and `run_python_code` to run arbitrary temporary Python snippets. "
+        "Because you can execute code via `run_python_code` directly inside the live Pythonista interpreter, the skills' advice to verify APIs with `dir()` and `help()` is meant literally—run a quick inspection snippet whenever unsure."
+    )
+    return base_sys_prompt + "\n\n" + SKILL_LIB.system_prompt()
+
+
+def persist_session(session, name: str = None) -> tuple:
+    """Saves the current session to disk. Returns (ok: bool, error_msg: str | None)."""
+    try:
+        ws_root = get_workspace_root()
+        ws_label = format_workspace_path(ws_root)
+        save_session(session, workspace=ws_root, workspace_label=ws_label, name=name)
+        return True, None
+    except Exception as e:
+        return False, str(e)
+
+
+class TurnCallbacks:
+    """Optional callback hooks for driving a UI or CLI from `run_turn`."""
+
+    def on_status(self, message: str):
+        pass
+
+    def on_assistant_text(self, text: str):
+        pass
+
+    def on_tool_start(self, call_id: str, name: str, args: dict):
+        pass
+
+    def on_tool_end(self, call_id: str, name: str, args: dict, result, is_error: bool, duration: float):
+        pass
+
+    def on_warning(self, message: str):
+        pass
+
+    def on_error(self, message: str):
+        pass
+
+    def on_cancelled(self):
+        pass
+
+    def on_done(self, ok: bool):
+        pass
+
+
+def _is_cancelled(cancel_event: threading.Event) -> bool:
+    return bool(cancel_event is not None and cancel_event.is_set())
+
+
+def run_turn(
+    session,
+    user_input: str,
+    callbacks: TurnCallbacks = None,
+    cancel_event: threading.Event = None,
+    max_tool_steps: int = 20,
+) -> bool:
+    """
+    Executes one complete agent turn (user message + up to `max_tool_steps` tool rounds).
+    Safe to run on a background thread. Restores session snapshot on error or cancellation.
+    Returns True if the turn completed normally, False otherwise.
+    """
+    cb = callbacks or TurnCallbacks()
+    turn_snapshot = session.snapshot()
+    ok = False
+
+    try:
+        sys_prompt = build_system_prompt()
+        cb.on_status(f"Thinking ({session.active_model_label})...")
+
+        if _is_cancelled(cancel_event):
+            session.restore(turn_snapshot)
+            cb.on_cancelled()
+            return False
+
+        response = session.send_user_message(user_input, sys_prompt)
+
+        for step_idx in range(max_tool_steps):
+            if _is_cancelled(cancel_event):
+                session.restore(turn_snapshot)
+                cb.on_cancelled()
+                return False
+
+            text = (response.get("text") or "").strip()
+            tool_calls = response.get("tool_calls") or []
+
+            if not text and not tool_calls:
+                cb.on_warning("Model returned an empty response.")
+                break
+
+            if text:
+                cb.on_assistant_text(text)
+
+            if not tool_calls:
+                break
+
+            tool_results = []
+            for tc_idx, tc in enumerate(tool_calls):
+                if _is_cancelled(cancel_event):
+                    session.restore(turn_snapshot)
+                    cb.on_cancelled()
+                    return False
+
+                call_id = tc.get("id") or f"tool_{step_idx}_{tc_idx}_{int(time.time() * 1000)}"
+                fname = tc.get("name") or "unknown"
+                fargs = tc.get("arguments") or {}
+                if isinstance(fargs, str):
+                    try:
+                        fargs = json.loads(fargs)
+                    except json.JSONDecodeError:
+                        fargs = {"_raw": fargs}
+
+                cb.on_status(f"Step {step_idx + 1}/{max_tool_steps}: {fname}...")
+                cb.on_tool_start(call_id, fname, fargs)
+
+                t0 = time.monotonic()
+                is_err = False
+                try:
+                    if fname in SKILL_LIB.tool_names:
+                        result = SKILL_LIB.handle_tool(fname, fargs)
+                        if isinstance(result, str) and result.startswith("Error:"):
+                            is_err = True
+                    elif fname not in TOOL_DISPATCH:
+                        result = {"status": "error", "message": f"Unknown tool: {fname}"}
+                        is_err = True
+                    else:
+                        result = TOOL_DISPATCH[fname](**fargs)
+                        if isinstance(result, dict) and result.get("status") == "error":
+                            is_err = True
+                except Exception as tool_err:
+                    result = {"status": "error", "message": str(tool_err)}
+                    is_err = True
+
+                elapsed = time.monotonic() - t0
+                cb.on_tool_end(call_id, fname, fargs, result, is_err, elapsed)
+
+                tool_results.append({
+                    "call_id": call_id,
+                    "name": fname,
+                    "is_error": is_err,
+                    "result": result,
+                })
+
+            if _is_cancelled(cancel_event):
+                session.restore(turn_snapshot)
+                cb.on_cancelled()
+                return False
+
+            cb.on_status(f"Thinking (step {step_idx + 2})...")
+            response = session.send_tool_results(tool_results, sys_prompt)
+        else:
+            cb.on_warning("Reached maximum tool call depth for a single turn.")
+
+        if session.turn_count > 0:
+            saved_ok, save_err = persist_session(session)
+            if not saved_ok:
+                cb.on_warning(f"Auto-save failed: {save_err}")
+
+        ok = True
+        return True
+
+    except requests.exceptions.RequestException as e:
+        session.restore(turn_snapshot)
+        cb.on_error(f"Network error: {e}")
+        return False
+    except Exception as e:
+        session.restore(turn_snapshot)
+        cb.on_error(f"Error: {e}")
+        return False
+    finally:
+        cb.on_done(ok)

@@ -119,37 +119,95 @@ def tool_list_directory(dirpath="."):
         items.append(f"{entry}/" if os.path.isdir(full) else entry)
     return {"status": "success", "directory": dirpath, "items": items}
 
+def _is_active_editor_file(target: str) -> bool:
+    """Returns True if `target` is the file currently open in Pythonista's active editor tab."""
+    if not is_pythonista:
+        return False
+    try:
+        ed_path = editor.get_path()
+        if not ed_path:
+            return False
+        return os.path.realpath(ed_path) == os.path.realpath(target)
+    except Exception:
+        return False
+
+
+def _mirror_replace_in_editor(start: int, end: int, replacement: str) -> bool:
+    """Mirrors an edit into Pythonista's active editor buffer so autosave never clobbers disk writes."""
+    if not is_pythonista:
+        return False
+    try:
+        editor.replace_text(start, end, replacement)
+        return True
+    except Exception:
+        return False
+
+
 def tool_read_local_file(filepath):
     target = safe_path(filepath)
+    if _is_active_editor_file(target):
+        try:
+            ed_text = editor.get_text()
+            if ed_text is not None:
+                return {"status": "success", "filepath": filepath, "file_content": ed_text, "source": "editor"}
+        except Exception:
+            pass
     with open(target, 'r', encoding='utf-8') as f:
         content = f.read()
     return {"status": "success", "filepath": filepath, "file_content": content}
 
+
 def tool_write_local_file(filepath, content):
     target = safe_path(filepath)
     os.makedirs(os.path.dirname(target), exist_ok=True)
+    is_open = _is_active_editor_file(target)
     with open(target, 'w', encoding='utf-8') as f:
         f.write(content)
-    if is_pythonista and editor.get_path() and os.path.abspath(editor.get_path()) == target:
-        editor.reload_files()
-    return {"status": "success", "message": f"Wrote {len(content)} chars to {filepath}"}
+    synced = False
+    if is_open:
+        try:
+            current = editor.get_text() or ""
+            synced = _mirror_replace_in_editor(0, len(current), content)
+        except Exception:
+            synced = False
+    res = {"status": "success", "message": f"Wrote {len(content)} chars to {filepath}"}
+    if synced:
+        res["editor_synced"] = True
+    return res
+
 
 def tool_patch_local_file(filepath, search_text, replace_text):
     target = safe_path(filepath)
-    with open(target, 'r', encoding='utf-8') as f:
-        content = f.read()
+    is_open = _is_active_editor_file(target)
+    content = None
+    if is_open:
+        try:
+            content = editor.get_text()
+        except Exception:
+            content = None
+    if content is None:
+        with open(target, 'r', encoding='utf-8') as f:
+            content = f.read()
+
     count = content.count(search_text)
     if count == 0:
         return {"status": "error", "message": "search_text not found in file."}
     if count > 1:
         return {"status": "error", "message": f"search_text matched {count} times."}
-    
-    new_content = content.replace(search_text, replace_text, 1)
+
+    idx = content.find(search_text)
+    new_content = content[:idx] + replace_text + content[idx + len(search_text):]
     with open(target, 'w', encoding='utf-8') as f:
         f.write(new_content)
-    if is_pythonista and editor.get_path() and os.path.abspath(editor.get_path()) == target:
-        editor.reload_files()
-    return {"status": "success", "message": f"Successfully patched {filepath}"}
+
+    synced = False
+    if is_open:
+        synced = _mirror_replace_in_editor(idx, idx + len(search_text), replace_text)
+
+    res = {"status": "success", "message": f"Successfully patched {filepath}"}
+    if synced:
+        res["editor_synced"] = True
+    return res
 
 def tool_run_python_script(filepath):
     target = safe_path(filepath)

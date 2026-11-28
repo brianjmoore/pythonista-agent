@@ -79,6 +79,10 @@ def resolve_launch_target():
 
 
 def main():
+    use_console = '--console' in sys.argv
+    if use_console:
+        sys.argv = [a for a in sys.argv if a != '--console']
+
     target_dir, resume_target = resolve_launch_target()
     if not target_dir and not resume_target:
         return
@@ -86,13 +90,22 @@ def main():
     if AGENT_DIR not in sys.path:
         sys.path.insert(0, AGENT_DIR)
 
-    spec = importlib.util.spec_from_file_location(
-        'pythonista_agent_main',
-        os.path.join(AGENT_DIR, 'main.py'),
-    )
-    agent_main = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(agent_main)
-    agent_main.run_agent(initial_dir=target_dir, resume=resume_target)
+    if use_console:
+        spec = importlib.util.spec_from_file_location(
+            'pythonista_agent_main',
+            os.path.join(AGENT_DIR, 'main.py'),
+        )
+        agent_main = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(agent_main)
+        agent_main.run_agent(initial_dir=target_dir, resume=resume_target)
+    else:
+        spec = importlib.util.spec_from_file_location(
+            'pythonista_agent_ui',
+            os.path.join(AGENT_DIR, 'ui_app.py'),
+        )
+        agent_ui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(agent_ui)
+        agent_ui.launch_ui(initial_dir=target_dir, resume=resume_target)
 
 
 if __name__ == '__main__':
