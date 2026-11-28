@@ -492,41 +492,88 @@ class AgentSession:
         {'text': str, 'tool_calls': list}.
         Each item in tool_results has: {'call_id', 'name', 'is_error', 'result'}
         """
+        def _split_image_result(result):
+            if isinstance(result, dict) and isinstance(result.get("_image"), dict):
+                img = result["_image"]
+                meta = {k: v for k, v in result.items() if k != "_image"}
+                summary = meta.get("message") or json.dumps(meta)
+                return img, summary
+            return None, None
+
         if self.provider == "gemini":
-            func_results_input = [
-                {
-                    "type": "function_result",
-                    "call_id": r["call_id"],
-                    "name": r["name"],
-                    "is_error": r["is_error"],
-                    "result": r["result"],
-                }
-                for r in tool_results
-            ]
+            func_results_input = []
+            for r in tool_results:
+                img, summary = _split_image_result(r["result"])
+                if img:
+                    payload_res = [
+                        {"type": "text", "text": summary},
+                        {
+                            "type": "image",
+                            "data": img["data"],
+                            "mime_type": img.get("mime_type", "image/jpeg"),
+                        },
+                    ]
+                else:
+                    payload_res = r["result"]
+                func_results_input.append(
+                    {
+                        "type": "function_result",
+                        "call_id": r["call_id"],
+                        "name": r["name"],
+                        "is_error": r["is_error"],
+                        "result": payload_res,
+                    }
+                )
             resp = self._send_gemini(func_results_input, sys_prompt)
 
         elif self.provider == "anthropic":
-            blocks = [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": r["call_id"],
-                    "content": r["result"] if isinstance(r["result"], str) else json.dumps(r["result"]),
-                    "is_error": r["is_error"],
-                }
-                for r in tool_results
-            ]
+            blocks = []
+            for r in tool_results:
+                img, summary = _split_image_result(r["result"])
+                if img:
+                    content = [
+                        {"type": "text", "text": summary},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": img.get("mime_type", "image/jpeg"),
+                                "data": img["data"],
+                            },
+                        },
+                    ]
+                else:
+                    content = r["result"] if isinstance(r["result"], str) else json.dumps(r["result"])
+                blocks.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": r["call_id"],
+                        "content": content,
+                        "is_error": r["is_error"],
+                    }
+                )
             self.messages.append({"role": "user", "content": blocks})
             resp = self._call_anthropic(sys_prompt)
 
         elif self.provider == "openai":
-            func_outputs = [
-                {
-                    "type": "function_call_output",
-                    "call_id": r["call_id"],
-                    "output": r["result"] if isinstance(r["result"], str) else json.dumps(r["result"]),
-                }
-                for r in tool_results
-            ]
+            func_outputs = []
+            for r in tool_results:
+                img, summary = _split_image_result(r["result"])
+                if img:
+                    mime = img.get("mime_type", "image/jpeg")
+                    output = [
+                        {"type": "input_text", "text": summary},
+                        {"type": "input_image", "image_url": f"data:{mime};base64,{img['data']}"},
+                    ]
+                else:
+                    output = r["result"] if isinstance(r["result"], str) else json.dumps(r["result"])
+                func_outputs.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": r["call_id"],
+                        "output": output,
+                    }
+                )
             resp = self._send_openai(func_outputs, sys_prompt)
 
         else:

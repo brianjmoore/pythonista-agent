@@ -9,6 +9,7 @@ if _AGENT_DIR not in sys.path:
     sys.path.insert(0, _AGENT_DIR)
 
 from skills_loader import SkillLibrary
+from images import load_image_from_path
 
 try:
     import editor
@@ -157,6 +158,21 @@ def tool_read_local_file(filepath):
     return {"status": "success", "filepath": filepath, "file_content": content}
 
 
+def tool_read_image(filepath):
+    target = safe_path(filepath)
+    if not os.path.isfile(target):
+        return {"status": "error", "message": f"Image file not found: {filepath}"}
+    img = load_image_from_path(target)
+    return {
+        "status": "success",
+        "filepath": filepath,
+        "message": f"Loaded image {filepath} ({img['width']}x{img['height']})",
+        "width": img["width"],
+        "height": img["height"],
+        "_image": img,
+    }
+
+
 def tool_write_local_file(filepath, content):
     target = safe_path(filepath)
     os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -292,6 +308,7 @@ def tool_list_skill_files(skill: str = None):
 TOOL_DISPATCH = {
     "list_directory": tool_list_directory,
     "read_local_file": tool_read_local_file,
+    "read_image": tool_read_image,
     "write_local_file": tool_write_local_file,
     "patch_local_file": tool_patch_local_file,
     "run_python_script": tool_run_python_script,
@@ -321,6 +338,18 @@ BASE_TOOLS = [
             "type": "object",
             "properties": {
                 "filepath": {"type": "string", "description": "Relative path of the file to read, e.g., 'script.py'"}
+            },
+            "required": ["filepath"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "read_image",
+        "description": "Loads a local image file (PNG, JPEG, GIF, WebP, etc.) from the workspace so you can visually inspect it.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filepath": {"type": "string", "description": "Relative path of the image file in the workspace, e.g., 'plot.png'"}
             },
             "required": ["filepath"]
         }

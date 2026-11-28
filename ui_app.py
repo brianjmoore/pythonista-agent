@@ -193,6 +193,16 @@ def _format_tool_result_html(name: str, result, is_error: bool) -> str:
             parts.append("<div class='sync-note'>Mirrored into active editor buffer</div>")
         if result.get("message"):
             parts.append(f"<div class='tool-msg'>{html.escape(str(result['message']))}</div>")
+        if isinstance(result.get("_image"), dict):
+            img = result["_image"]
+            b64 = img.get("thumb_b64") or img.get("data")
+            if b64:
+                mime = img.get("mime_type", "image/jpeg")
+                alt = html.escape(str(result.get("filepath") or img.get("label", "image")))
+                parts.append(
+                    f"<div class='msg-imgs' style='margin-top:6px'>"
+                    f"<img src='data:{mime};base64,{b64}' alt='{alt}'></div>"
+                )
         if result.get("stdout"):
             parts.append(
                 "<div class='tool-label'>stdout</div>"
@@ -231,6 +241,8 @@ def _tool_summary_label(name: str, args: dict) -> tuple:
     fp = args.get("filepath")
     if fp and name in ("read_local_file", "write_local_file", "patch_local_file", "run_python_script"):
         return f"{name} · {fp}", fp
+    if fp and name == "read_image":
+        return f"read_image · {fp}", None
     if name == "list_directory":
         dp = args.get("dirpath", ".")
         return f"list_directory · {dp}", None
