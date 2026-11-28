@@ -102,6 +102,7 @@ def run_turn(
     callbacks: TurnCallbacks = None,
     cancel_event: threading.Event = None,
     max_tool_steps: int = 20,
+    images: list = None,
 ) -> bool:
     """
     Executes one complete agent turn (user message + up to `max_tool_steps` tool rounds).
@@ -121,7 +122,7 @@ def run_turn(
             cb.on_cancelled()
             return False
 
-        response = session.send_user_message(user_input, sys_prompt)
+        response = session.send_user_message(user_input, sys_prompt, images=images)
 
         for step_idx in range(max_tool_steps):
             if _is_cancelled(cancel_event):

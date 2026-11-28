@@ -312,10 +312,14 @@ class AgentSession:
         if self.name:
             return self.name
         for item in self.history:
-            if item.get("role") == "user" and item.get("text"):
-                first_line = item["text"].strip().splitlines()[0].strip()
-                if first_line:
-                    return first_line[:60] + ("..." if len(first_line) > 60 else "")
+            if item.get("role") == "user":
+                if item.get("text"):
+                    first_line = item["text"].strip().splitlines()[0].strip()
+                    if first_line:
+                        return first_line[:60] + ("..." if len(first_line) > 60 else "")
+                imgs = item.get("images") or []
+                if imgs:
+                    return "[Image]" if len(imgs) == 1 else f"[{len(imgs)} images]"
         return self.session_id
 
     def get_models_to_try(self) -> list:
@@ -346,12 +350,24 @@ class AgentSession:
     def set_model(self, model: str = None):
         self.model = model
 
-    def _record_history(self, role: str, text: str):
+    def _record_history(self, role: str, text: str, images: list = None):
         cleaned = (text or "").strip()
-        if not cleaned:
+        imgs = images or []
+        if not cleaned and not imgs:
             return
         now = _utc_now_iso()
-        self.history.append({"role": role, "text": cleaned, "ts": now})
+        entry = {"role": role, "text": cleaned, "ts": now}
+        if imgs:
+            entry["images"] = [
+                {
+                    "mime_type": img.get("mime_type", "image/jpeg"),
+                    "thumb_b64": img.get("thumb_b64") or img.get("data", ""),
+                    "label": img.get("label", "image"),
+                }
+                for img in imgs
+                if img.get("thumb_b64") or img.get("data")
+            ]
+        self.history.append(entry)
         self.updated_at = now
 
     def snapshot(self) -> dict:
@@ -404,16 +420,65 @@ class AgentSession:
         self.created_at = data.get("created_at") or now
         self.updated_at = data.get("updated_at") or now
 
-    def send_user_message(self, user_input: str, sys_prompt: str) -> dict:
-        """Sends a user message and returns normalized {'text': str, 'tool_calls': list}."""
-        self._record_history("user", user_input)
+    def send_user_message(self, user_input: str, sys_prompt: str, images: list = None) -> dict:
+        """Sends a user message (with optional prepared images) and returns normalized {'text': str, 'tool_calls': list}."""
+        imgs = images or []
+        self._record_history("user", user_input, images=imgs)
+
         if self.provider == "gemini":
-            resp = self._send_gemini(user_input, sys_prompt)
+            if imgs:
+                parts = []
+                if user_input:
+                    parts.append({"type": "text", "text": user_input})
+                for img in imgs:
+                    parts.append(
+                        {
+                            "type": "image",
+                            "data": img["data"],
+                            "mime_type": img.get("mime_type", "image/jpeg"),
+                        }
+                    )
+                resp = self._send_gemini(parts, sys_prompt)
+            else:
+                resp = self._send_gemini(user_input, sys_prompt)
+
         elif self.provider == "anthropic":
-            self.messages.append({"role": "user", "content": user_input})
+            if imgs:
+                blocks = [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": img.get("mime_type", "image/jpeg"),
+                            "data": img["data"],
+                        },
+                    }
+                    for img in imgs
+                ]
+                if user_input:
+                    blocks.append({"type": "text", "text": user_input})
+                self.messages.append({"role": "user", "content": blocks})
+            else:
+                self.messages.append({"role": "user", "content": user_input})
             resp = self._call_anthropic(sys_prompt)
+
         elif self.provider == "openai":
-            resp = self._send_openai(user_input, sys_prompt)
+            if imgs:
+                content = []
+                if user_input:
+                    content.append({"type": "input_text", "text": user_input})
+                for img in imgs:
+                    mime = img.get("mime_type", "image/jpeg")
+                    content.append(
+                        {
+                            "type": "input_image",
+                            "image_url": f"data:{mime};base64,{img['data']}",
+                        }
+                    )
+                resp = self._send_openai([{"role": "user", "content": content}], sys_prompt)
+            else:
+                resp = self._send_openai(user_input, sys_prompt)
+
         else:
             raise ValueError(f"Unsupported provider: {self.provider}")
 

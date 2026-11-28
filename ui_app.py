@@ -1,3 +1,4 @@
+import base64
 import difflib
 import html
 import json
@@ -19,6 +20,12 @@ import markdown2
 from pygments.formatters import HtmlFormatter
 
 try:
+    import photos
+    _HAS_PHOTOS = True
+except ImportError:
+    _HAS_PHOTOS = False
+
+try:
     from objc_util import ObjCClass, ObjCInstance, sel
     _HAS_OBJC = True
 except ImportError:
@@ -32,6 +39,7 @@ from api import (
     set_api_key,
 )
 from engine import TurnCallbacks, persist_session, run_turn
+from images import load_image_from_path, prepare_pil_image
 from sessions import (
     delete_session,
     find_session,
@@ -116,6 +124,25 @@ def render_markdown_html(text: str) -> str:
         return markdown2.markdown(text, extras=_MD_EXTRAS)
     except Exception:
         return f"<p>{html.escape(text).replace(chr(10), '<br>')}</p>"
+
+
+def _render_user_message_html(text: str, images: list = None) -> str:
+    parts = []
+    if images:
+        img_tags = []
+        for img in images:
+            b64 = img.get("thumb_b64") or img.get("data")
+            if not b64:
+                continue
+            mime = img.get("mime_type", "image/jpeg")
+            alt = html.escape(img.get("label", "image"))
+            img_tags.append(f'<img src="data:{mime};base64,{b64}" alt="{alt}">')
+        if img_tags:
+            parts.append(f"<div class='msg-imgs'>{''.join(img_tags)}</div>")
+    cleaned = (text or "").strip()
+    if cleaned:
+        parts.append(f"<div>{html.escape(cleaned).replace(chr(10), '<br>')}</div>")
+    return "".join(parts)
 
 
 def _render_patch_diff_html(search_text: str, replace_text: str) -> str:
@@ -292,6 +319,20 @@ def build_shell_html(dark: bool) -> str:
     letter-spacing: 0.4px;
     color: {c['muted']};
     margin-bottom: 4px;
+  }}
+  .msg-imgs {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 6px;
+  }}
+  .msg-imgs img {{
+    max-width: 180px;
+    max-height: 180px;
+    border-radius: 8px;
+    border: 1px solid {c['border']};
+    object-fit: cover;
+    display: block;
   }}
   .msg-body p:first-child {{ margin-top: 0; }}
   .msg-body p:last-child {{ margin-bottom: 0; }}
@@ -814,6 +855,7 @@ class AgentChatView(ui.View):
         self._cancel_event = None
         self._kb_height = 0.0
         self._composer_height = 42.0
+        self._pending_images = []
 
         # Title-bar items
         self.left_button_items = [
@@ -868,6 +910,24 @@ class AgentChatView(ui.View):
         self.composer_border = ui.View(background_color=self.colors["border"])
         self.composer_bar.add_subview(self.composer_border)
 
+        self.attach_strip = ui.ScrollView(
+            background_color=self.colors["bar_bg"],
+            shows_horizontal_scroll_indicator=False,
+            shows_vertical_scroll_indicator=False,
+            hidden=True,
+        )
+
+        self.attach_btn = ui.Button(
+            title="📎",
+            font=("<system>", 18),
+            tint_color=self.colors["accent"],
+            background_color=self.colors["pill_bg"],
+            border_color=self.colors["border"],
+            border_width=1,
+            corner_radius=10,
+            action=self._tapped_attach,
+        )
+
         self.input_tv = ui.TextView(
             font=("<system>", 15),
             text_color=self.colors["text"],
@@ -895,6 +955,8 @@ class AgentChatView(ui.View):
             action=self._tapped_send_or_stop,
         )
 
+        self.composer_bar.add_subview(self.attach_strip)
+        self.composer_bar.add_subview(self.attach_btn)
         self.composer_bar.add_subview(self.input_tv)
         self.composer_bar.add_subview(self.placeholder_lbl)
         self.composer_bar.add_subview(self.send_btn)
@@ -949,7 +1011,8 @@ class AgentChatView(ui.View):
             self.spinner.frame = (w - pad - 22, 7, 22, 22)
 
         bottom_safe = 0.0 if self._kb_height > 0 else self._get_bottom_safe_inset()
-        comp_bar_h = self._composer_height + 16 + bottom_safe
+        strip_h = 58.0 if self._pending_images else 0.0
+        comp_bar_h = strip_h + self._composer_height + 16 + bottom_safe
         bottom_y = max(ctx_h + 60, h - self._kb_height)
         comp_y = bottom_y - comp_bar_h
 
@@ -957,11 +1020,19 @@ class AgentChatView(ui.View):
         self.composer_bar.frame = (0, comp_y, w, comp_bar_h)
         self.composer_border.frame = (0, 0, w, 0.5)
 
+        self.attach_strip.hidden = not bool(self._pending_images)
+        if self._pending_images:
+            self.attach_strip.frame = (pad, 6, max(40, w - pad * 2), 50)
+
+        input_y = 8 + strip_h
+        attach_w = 38
         btn_w = 64
-        tv_w = max(80, w - pad * 3 - btn_w)
-        self.input_tv.frame = (pad, 8, tv_w, self._composer_height)
-        self.placeholder_lbl.frame = (pad + 7, 8, tv_w - 14, 34)
-        self.send_btn.frame = (pad + tv_w + pad, 8 + self._composer_height - 38, btn_w, 38)
+        tv_x = pad + attach_w + 6
+        tv_w = max(80, w - tv_x - pad - btn_w - 6)
+        self.attach_btn.frame = (pad, input_y + self._composer_height - 38, attach_w, 38)
+        self.input_tv.frame = (tv_x, input_y, tv_w, self._composer_height)
+        self.placeholder_lbl.frame = (tv_x + 7, input_y, tv_w - 14, 34)
+        self.send_btn.frame = (tv_x + tv_w + 6, input_y + self._composer_height - 38, btn_w, 38)
 
         if not self._html_loaded and self.webview.width > 100:
             self._html_loaded = True
@@ -1123,14 +1194,133 @@ class AgentChatView(ui.View):
         for item in self.session.history:
             role = item.get("role")
             text = (item.get("text") or "").strip()
-            if not text:
+            imgs = item.get("images") or []
+            if not text and not imgs:
                 continue
             if role == "user":
-                user_html = html.escape(text).replace("\n", "<br>")
+                user_html = _render_user_message_html(text, imgs)
                 self._eval_js(f"window.appendUser({json.dumps(user_html)});")
             else:
                 asst_html = render_markdown_html(text)
                 self._eval_js(f"window.appendAssistant({json.dumps(asst_html)});")
+
+    # --- Image Attachments ---
+
+    def _refresh_attach_strip(self):
+        for sub in list(self.attach_strip.subviews):
+            self.attach_strip.remove_subview(sub)
+
+        x = 0
+        size = 46
+        gap = 8
+        for idx, img_dict in enumerate(self._pending_images):
+            card = ui.View(frame=(x, 2, size, size), corner_radius=8)
+            iv = ui.ImageView(
+                frame=(0, 0, size, size),
+                content_mode=ui.CONTENT_SCALE_ASPECT_FILL,
+                corner_radius=8,
+                border_color=self.colors["border"],
+                border_width=1,
+            )
+            iv.clips_to_bounds = True
+            try:
+                raw_bytes = base64.b64decode(img_dict.get("thumb_b64") or img_dict["data"])
+                iv.image = ui.Image.from_data(raw_bytes)
+            except Exception:
+                iv.background_color = self.colors["pill_bg"]
+            card.add_subview(iv)
+
+            rm_btn = ui.Button(
+                title="✕",
+                frame=(size - 18, 0, 18, 18),
+                font=("<system-bold>", 10),
+                tint_color="white",
+                background_color=(0, 0, 0, 0.72),
+                corner_radius=9,
+            )
+            rm_btn.action = lambda s, i=idx: self._remove_pending_image(i)
+            card.add_subview(rm_btn)
+            self.attach_strip.add_subview(card)
+            x += size + gap
+
+        self.attach_strip.content_size = (max(x, 1), 50)
+        self.layout()
+
+    def _remove_pending_image(self, index: int):
+        if 0 <= index < len(self._pending_images):
+            del self._pending_images[index]
+            self._refresh_attach_strip()
+
+    def _clear_pending_images(self):
+        if self._pending_images:
+            self._pending_images.clear()
+            self._refresh_attach_strip()
+
+    @ui.in_background
+    def _tapped_attach(self, sender):
+        if self._working:
+            console.hud_alert("Stop current turn first", "error", 1.0)
+            return
+
+        options = []
+        if _HAS_PHOTOS:
+            options.append("Photo Library")
+            options.append("Take Photo")
+        options.append("Paste from Clipboard")
+        options.append("Pick Image File")
+
+        choice = dialogs.list_dialog("Attach Image", options)
+        if not choice:
+            return
+
+        new_images = []
+        try:
+            if choice == "Photo Library":
+                picked = photos.pick_asset(title="Select Image(s)", multi=True)
+                if not picked:
+                    return
+                assets = picked if isinstance(picked, list) else [picked]
+                console.show_activity()
+                for idx, asset in enumerate(assets):
+                    pil_img = asset.get_image()
+                    if pil_img is not None:
+                        new_images.append(prepare_pil_image(pil_img, label=f"photo_{idx + 1}.jpg"))
+
+            elif choice == "Take Photo":
+                pil_img = photos.capture_image()
+                if pil_img is None:
+                    return
+                console.show_activity()
+                new_images.append(prepare_pil_image(pil_img, label="camera.jpg"))
+
+            elif choice == "Paste from Clipboard":
+                pil_img = clipboard.get_image()
+                if pil_img is None:
+                    console.hud_alert("No image in clipboard", "error", 1.2)
+                    return
+                console.show_activity()
+                new_images.append(prepare_pil_image(pil_img, label="clipboard.jpg"))
+
+            elif choice == "Pick Image File":
+                path = dialogs.pick_document(types=["public.image"])
+                if not path:
+                    return
+                console.show_activity()
+                new_images.append(load_image_from_path(path))
+        except Exception as e:
+            console.hud_alert(f"Image error: {str(e)[:36]}", "error", 1.5)
+            return
+        finally:
+            try:
+                console.hide_activity()
+            except Exception:
+                pass
+
+        if new_images:
+            def _add():
+                self._pending_images.extend(new_images)
+                self._refresh_attach_strip()
+            self._ui(_add)
 
     # --- Sending / Running Turns ---
 
@@ -1142,19 +1332,22 @@ class AgentChatView(ui.View):
             return
 
         raw = (self.input_tv.text or "").strip()
-        if not raw:
+        queued_images = list(self._pending_images)
+        if not raw and not queued_images:
             return
 
         self.input_tv.text = ""
         self._composer_height = 42.0
+        self._pending_images.clear()
+        self._refresh_attach_strip()
         self._on_composer_changed()
         self.input_tv.end_editing()
 
-        if raw.startswith("/"):
+        if raw.startswith("/") and not queued_images:
             self._handle_slash_command_bg(raw)
             return
 
-        self._start_turn_bg(raw)
+        self._start_turn_bg(raw, images=queued_images)
 
     @ui.in_background
     def _ensure_api_key_bg(self, provider: str) -> bool:
@@ -1178,8 +1371,9 @@ class AgentChatView(ui.View):
         ))
         return False
 
-    def _start_turn_bg(self, user_input: str):
-        user_html = html.escape(user_input).replace("\n", "<br>")
+    def _start_turn_bg(self, user_input: str, images: list = None):
+        imgs = images or []
+        user_html = _render_user_message_html(user_input, imgs)
         self._eval_js(f"window.appendUser({json.dumps(user_html)});")
 
         cancel_ev = threading.Event()
@@ -1256,7 +1450,7 @@ class AgentChatView(ui.View):
                         self._set_working(False),
                     ))
                     return
-            run_turn(self.session, user_input, callbacks=_UICallbacks(), cancel_event=cancel_ev)
+            run_turn(self.session, user_input, callbacks=_UICallbacks(), cancel_event=cancel_ev, images=imgs)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1403,6 +1597,7 @@ class AgentChatView(ui.View):
     def _apply_session_data(self, data: dict):
         if self.session.turn_count > 0:
             persist_session(self.session)
+        self._clear_pending_images()
         self.session.load_from_dict(data)
         saved_ws = data.get("workspace")
         ws_note = ""
@@ -1426,6 +1621,7 @@ class AgentChatView(ui.View):
             return
         if self.session.turn_count > 0:
             persist_session(self.session)
+        self._clear_pending_images()
         self.session.reset()
         self._refresh_header()
         self._render_session_history(initial_notice="Started a new conversation.")
