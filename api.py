@@ -1,7 +1,9 @@
 import copy
+import datetime
 import json
 import os
 import random
+import secrets
 import sys
 import time
 import keychain
@@ -268,6 +270,15 @@ def _extract_gemini_step_text(step: dict) -> str:
     return "".join(texts)
 
 
+def _utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _generate_session_id() -> str:
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    return f"{stamp}-{secrets.token_hex(2)}"
+
+
 class AgentSession:
     """Manages conversation state and API calls across Gemini, Anthropic, and OpenAI."""
 
@@ -276,8 +287,14 @@ class AgentSession:
         if self.provider not in PROVIDER_MODELS:
             raise ValueError(f"Unsupported provider: {self.provider}")
         self.model = model  # If None, uses PROVIDER_MODELS[self.provider] with fallback
-        self.last_interaction_id = None  # Used by Gemini stateful Interactions API
-        self.messages = []  # Used by OpenAI and Anthropic
+        self.last_interaction_id = None  # Used by Gemini stateful Interactions API / OpenAI Responses API
+        self.messages = []  # Used by Anthropic
+        self.history = []  # Provider-agnostic display transcript for resume previews
+        self.session_id = _generate_session_id()
+        self.name = None
+        now = _utc_now_iso()
+        self.created_at = now
+        self.updated_at = now
 
     @property
     def active_model_label(self) -> str:
@@ -285,6 +302,21 @@ class AgentSession:
             return f"{self.provider}:{self.model}"
         default_primary = PROVIDER_MODELS[self.provider][0]
         return f"{self.provider}:{default_primary} (auto-fallback)"
+
+    @property
+    def turn_count(self) -> int:
+        return sum(1 for item in self.history if item.get("role") == "user")
+
+    @property
+    def display_title(self) -> str:
+        if self.name:
+            return self.name
+        for item in self.history:
+            if item.get("role") == "user" and item.get("text"):
+                first_line = item["text"].strip().splitlines()[0].strip()
+                if first_line:
+                    return first_line[:60] + ("..." if len(first_line) > 60 else "")
+        return self.session_id
 
     def get_models_to_try(self) -> list:
         if self.model:
@@ -294,6 +326,12 @@ class AgentSession:
     def reset(self):
         self.last_interaction_id = None
         self.messages = []
+        self.history = []
+        self.session_id = _generate_session_id()
+        self.name = None
+        now = _utc_now_iso()
+        self.created_at = now
+        self.updated_at = now
 
     def set_provider(self, provider: str, model: str = None):
         provider = provider.lower()
@@ -308,27 +346,80 @@ class AgentSession:
     def set_model(self, model: str = None):
         self.model = model
 
+    def _record_history(self, role: str, text: str):
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        now = _utc_now_iso()
+        self.history.append({"role": role, "text": cleaned, "ts": now})
+        self.updated_at = now
+
     def snapshot(self) -> dict:
         return {
             "last_interaction_id": self.last_interaction_id,
             "messages": copy.deepcopy(self.messages),
+            "history": copy.deepcopy(self.history),
+            "updated_at": self.updated_at,
         }
 
     def restore(self, snap: dict):
         self.last_interaction_id = snap.get("last_interaction_id")
         self.messages = copy.deepcopy(snap.get("messages", []))
+        self.history = copy.deepcopy(snap.get("history", []))
+        if snap.get("updated_at"):
+            self.updated_at = snap["updated_at"]
+
+    def to_dict(self, workspace: str = None, workspace_label: str = None) -> dict:
+        """Serializes session state and metadata to a JSON-safe dictionary."""
+        return {
+            "version": 1,
+            "id": self.session_id,
+            "name": self.name,
+            "title": self.display_title,
+            "provider": self.provider,
+            "model": self.model,
+            "last_interaction_id": self.last_interaction_id,
+            "messages": copy.deepcopy(self.messages),
+            "history": copy.deepcopy(self.history),
+            "workspace": workspace,
+            "workspace_label": workspace_label,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "turn_count": self.turn_count,
+        }
+
+    def load_from_dict(self, data: dict):
+        """Restores session state in-place from a serialized session dictionary."""
+        provider = (data.get("provider") or "gemini").lower()
+        if provider not in PROVIDER_MODELS:
+            raise ValueError(f"Unsupported provider in saved session: '{provider}'")
+        self.provider = provider
+        self.model = data.get("model")
+        self.last_interaction_id = data.get("last_interaction_id")
+        self.messages = copy.deepcopy(data.get("messages") or [])
+        self.history = copy.deepcopy(data.get("history") or [])
+        self.session_id = data.get("id") or _generate_session_id()
+        self.name = data.get("name")
+        now = _utc_now_iso()
+        self.created_at = data.get("created_at") or now
+        self.updated_at = data.get("updated_at") or now
 
     def send_user_message(self, user_input: str, sys_prompt: str) -> dict:
         """Sends a user message and returns normalized {'text': str, 'tool_calls': list}."""
+        self._record_history("user", user_input)
         if self.provider == "gemini":
-            return self._send_gemini(user_input, sys_prompt)
+            resp = self._send_gemini(user_input, sys_prompt)
         elif self.provider == "anthropic":
             self.messages.append({"role": "user", "content": user_input})
-            return self._call_anthropic(sys_prompt)
+            resp = self._call_anthropic(sys_prompt)
         elif self.provider == "openai":
-            return self._send_openai(user_input, sys_prompt)
+            resp = self._send_openai(user_input, sys_prompt)
         else:
             raise ValueError(f"Unsupported provider: {self.provider}")
+
+        if resp.get("text"):
+            self._record_history("assistant", resp["text"])
+        return resp
 
     def send_tool_results(self, tool_results: list, sys_prompt: str) -> dict:
         """
@@ -347,7 +438,7 @@ class AgentSession:
                 }
                 for r in tool_results
             ]
-            return self._send_gemini(func_results_input, sys_prompt)
+            resp = self._send_gemini(func_results_input, sys_prompt)
 
         elif self.provider == "anthropic":
             blocks = [
@@ -360,7 +451,7 @@ class AgentSession:
                 for r in tool_results
             ]
             self.messages.append({"role": "user", "content": blocks})
-            return self._call_anthropic(sys_prompt)
+            resp = self._call_anthropic(sys_prompt)
 
         elif self.provider == "openai":
             func_outputs = [
@@ -371,10 +462,14 @@ class AgentSession:
                 }
                 for r in tool_results
             ]
-            return self._send_openai(func_outputs, sys_prompt)
+            resp = self._send_openai(func_outputs, sys_prompt)
 
         else:
             raise ValueError(f"Unsupported provider: {self.provider}")
+
+        if resp.get("text"):
+            self._record_history("assistant", resp["text"])
+        return resp
 
     def _send_gemini(self, current_input, sys_prompt: str) -> dict:
         payload = {

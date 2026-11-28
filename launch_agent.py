@@ -39,34 +39,48 @@ def pick_or_create_project(name=None):
     return project_dir
 
 
-def resolve_target_dir():
+def resolve_launch_target():
+    """Returns a (target_dir, resume_target) tuple, or (None, None) if cancelled."""
     mode = sys.argv[1].lower() if len(sys.argv) > 1 else ''
 
     if not mode:
-        choice = dialogs.list_dialog('Launch Agent', ['Edit Agent', 'Standalone Project'])
-        if choice == 'Edit Agent':
+        choice = dialogs.list_dialog(
+            'Launch Agent',
+            ['Resume Last Session', 'Resume Session...', 'Edit Agent', 'Standalone Project'],
+        )
+        if choice == 'Resume Last Session':
+            return None, 'last'
+        elif choice == 'Resume Session...':
+            return None, '--pick'
+        elif choice == 'Edit Agent':
             mode = 'self'
         elif choice == 'Standalone Project':
             mode = 'project'
         else:
-            return None
+            return None, None
+
+    if mode in ('resume', 'continue', 'last'):
+        if mode == 'last':
+            return None, 'last'
+        target = sys.argv[2] if len(sys.argv) > 2 else '--pick'
+        return None, target
 
     if mode in ('self', 'agent', 'edit'):
-        return AGENT_DIR
+        return AGENT_DIR, None
 
     if mode in ('project', 'new', 'standalone'):
         name = sys.argv[2] if len(sys.argv) > 2 else None
-        return pick_or_create_project(name)
+        return pick_or_create_project(name), None
 
     # Fallback: treat first argument as a direct directory path
     path = os.path.expanduser(sys.argv[1])
     os.makedirs(path, exist_ok=True)
-    return path
+    return path, None
 
 
 def main():
-    target_dir = resolve_target_dir()
-    if not target_dir:
+    target_dir, resume_target = resolve_launch_target()
+    if not target_dir and not resume_target:
         return
 
     if AGENT_DIR not in sys.path:
@@ -78,7 +92,7 @@ def main():
     )
     agent_main = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(agent_main)
-    agent_main.run_agent(initial_dir=target_dir)
+    agent_main.run_agent(initial_dir=target_dir, resume=resume_target)
 
 
 if __name__ == '__main__':

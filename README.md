@@ -5,6 +5,7 @@ An interactive, multi-provider AI coding assistant that runs directly inside **P
 ## Features
 
 - **Multi-provider support** — Switch seamlessly between **Gemini** (Interactions API), **Anthropic** (Messages API), and **OpenAI** (Responses API), with automatic retry/backoff and model fallback chains.
+- **Auto-save & session resume** — Conversations automatically save after every turn (protecting against iOS backgrounding) to `~/Documents/.pythonista-agent/sessions/`, with `/save`, `/resume` (including a native Pythonista picker), and `/sessions` commands.
 - **Sandboxed workspace tools** — List directories, read/write/patch files (auto-reloading the open file in Pythonista's editor), run workspace scripts, and execute temporary Python snippets in memory.
 - **Progressive-disclosure Pythonista skills** — Includes 9 reference skills (`pythonista-core`, `pythonista-ui`, `pythonista-scene`, `pythonista-io`, `pythonista-media`, `pythonista-sensors`, `pythonista-automation`, `pythonista-objc`, `pythonista-packages`) loaded on demand so the model knows iOS/Pythonista APIs and constraints without bloating the prompt.
 - **Keychain-backed secrets** — API keys are stored securely in Pythonista's `keychain` (with environment variable fallbacks).
@@ -16,6 +17,7 @@ An interactive, multi-provider AI coding assistant that runs directly inside **P
 | --- | --- |
 | `main.py` | Interactive REPL, slash commands, tool-execution loop, and editor integration. |
 | `api.py` | `AgentSession` and HTTP clients for Gemini, Anthropic, and OpenAI with retries and model fallback. |
+| `sessions.py` | Atomic session persistence, search, listing, and deletion (`~/Documents/.pythonista-agent/sessions/`). |
 | `tools.py` | Workspace sandboxing (`safe_path`) and tool implementations (`list_directory`, `read_local_file`, `write_local_file`, `patch_local_file`, `run_python_script`, `run_python_code`). |
 | `skills_loader.py` | Progressive-disclosure loader for Markdown reference skills. |
 | `skills/` | Built-in Pythonista reference skill library. |
@@ -47,13 +49,16 @@ Run `main.py` directly in Pythonista to start the interactive console session.
 | Command | Description |
 | --- | --- |
 | `/dir [path \| --pick \| --mkdir <path>]` | Show or change the active workspace directory (aliases: `/cd`, `/pwd`, `/workspace`). `--pick` opens a native Pythonista folder picker. |
-| `/provider <gemini\|anthropic\|openai> [model]` | Switch AI provider (resets conversation history). |
+| `/save [name]` | Explicitly save (and optionally name/rename) the current session. Sessions also auto-save after every turn. |
+| `/resume [last \| # \| name \| id]` | Resume a saved session and restore its provider, model, history, and workspace. With no argument, opens a native Pythonista picker (alias: `/load`). |
+| `/sessions [delete <# \| name \| id>]` | List saved sessions (most recent first) or delete a saved session. |
+| `/provider <gemini\|anthropic\|openai> [model]` | Switch AI provider (starts a fresh session). |
 | `/model <model_name\|auto>` | Pin a specific model or revert to `auto` fallback. Supports `provider:model` syntax. |
 | `/models [live\|gemini\|anthropic\|openai]` | List configured default fallback chains, or query live API models. |
 | `/key <gemini\|anthropic\|openai> [api_key]` | Save an API key to Pythonista's keychain. |
-| `/clear` | Reset conversation history. |
+| `/clear` | Save the current session (if non-empty) and start a fresh conversation. |
 | `/help` | Show available commands and active provider/workspace. |
-| `quit` / `exit` | Exit the agent. |
+| `quit` / `exit` | Save and exit the agent. |
 
 ---
 
@@ -89,7 +94,10 @@ Assuming `launch_agent.py` is at `~/Documents/launch_agent.py`:
 
 | Goal | `sys.argv` | URL |
 | --- | --- | --- |
-| **Interactive mode picker** (choose *Edit Agent* or *Standalone Project*) | *(none)* | `pythonista3://launch_agent.py?action=run` |
+| **Interactive mode picker** (Resume Last, Resume Session, Edit Agent, or Standalone Project) | *(none)* | `pythonista3://launch_agent.py?action=run` |
+| **Resume the most recent session immediately** (`last` or `resume`, `last`) | `['last']` | `pythonista3://launch_agent.py?action=run&argv=last` |
+| **Open the saved session picker** (`resume` or `continue`) | `['resume']` | `pythonista3://launch_agent.py?action=run&argv=resume` |
+| **Resume a specific named session** | `['resume', 'my-session']` | `pythonista3://launch_agent.py?action=run&argv=resume&argv=my-session` |
 | **Edit the agent repo itself** (`self`, `agent`, or `edit`) | `['self']` | `pythonista3://launch_agent.py?action=run&argv=self` |
 | **Pick or create a standalone project** (`project`, `new`, or `standalone`) | `['project']` | `pythonista3://launch_agent.py?action=run&argv=project` |
 | **Open or create a named project** in `~/Documents/Projects/<name>` | `['project', 'my-app']` | `pythonista3://launch_agent.py?action=run&argv=project&argv=my-app` |

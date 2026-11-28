@@ -20,9 +20,11 @@ except ImportError:
 import skills_loader as _skills_mod
 import tools as _tools_mod
 import api as _api_mod
+import sessions as _sessions_mod
 importlib.reload(_skills_mod)
 importlib.reload(_tools_mod)
 importlib.reload(_api_mod)
+importlib.reload(_sessions_mod)
 
 from api import (
     AgentSession,
@@ -31,6 +33,15 @@ from api import (
     fetch_provider_models,
     get_api_key,
     set_api_key,
+)
+from sessions import (
+    delete_session,
+    find_session,
+    format_relative_time,
+    format_session_summary,
+    list_sessions,
+    load_session_file,
+    save_session,
 )
 from tools import (
     DOCUMENTS_ROOT,
@@ -45,13 +56,16 @@ from tools import (
 def print_help(session: AgentSession):
     print("Commands:")
     print("  /dir [path|--pick|--mkdir <path>]           - Show or change workspace directory")
-    print("  /provider <gemini|anthropic|openai> [model] - Switch AI provider (resets session)")
+    print("  /save [name]                                - Save current session (auto-saves every turn)")
+    print("  /resume [last|#|name|id]                    - Resume a saved session (picker if no arg)")
+    print("  /sessions [delete <#|name|id>]              - List or delete saved sessions")
+    print("  /provider <gemini|anthropic|openai> [model] - Switch AI provider (starts fresh session)")
     print("  /model <model_name|auto>                    - Set specific model or 'auto' fallback")
     print("  /models [live|gemini|anthropic|openai]      - List default or live API models")
     print("  /key <gemini|anthropic|openai> [api_key]    - Save API key to keychain")
-    print("  /clear                                      - Reset conversation history")
+    print("  /clear                                      - Start a fresh conversation")
     print("  /help                                       - Show this help message")
-    print("  quit / exit                                 - Exit agent")
+    print("  quit / exit                                 - Save & exit agent")
     cprint(
         f"\nActive: {session.active_model_label} | Workspace: {format_workspace_path()}\n",
         0.4, 0.8, 1.0,
@@ -209,6 +223,157 @@ def handle_dir_command(arg_str: str):
         cprint(f"[Error changing directory]: {e}\n", 1.0, 0.3, 0.3)
 
 
+def _persist_session(session: AgentSession, name: str = None, quiet: bool = True) -> bool:
+    """Saves the current session to disk. Returns True on success."""
+    try:
+        ws_root = get_workspace_root()
+        ws_label = format_workspace_path(ws_root)
+        save_session(session, workspace=ws_root, workspace_label=ws_label, name=name)
+        return True
+    except Exception as e:
+        if not quiet:
+            cprint(f"[Error saving session]: {e}\n", 1.0, 0.3, 0.3)
+        else:
+            cprint(f"[Warning: auto-save failed: {e}]", 1.0, 0.6, 0.0)
+        return False
+
+
+def _print_resume_preview(session: AgentSession, max_items: int = 4):
+    """Displays the last few messages from the resumed session so the user has context."""
+    if not session.history:
+        return
+    recent = session.history[-max_items:]
+    cprint("--- Recent conversation ---", 0.5, 0.5, 0.5)
+    for item in recent:
+        role = item.get("role", "")
+        text = (item.get("text") or "").strip()
+        if len(text) > 260:
+            text = text[:257] + "..."
+        if role == "user":
+            cprint(f"You: {text}", 0.2, 0.6, 1.0)
+        else:
+            cprint(f"Agent: {text}", 0.0, 0.8, 0.2)
+    cprint("---------------------------\n", 0.5, 0.5, 0.5)
+
+
+def _apply_resumed_session(session: AgentSession, data: dict) -> bool:
+    """Loads serialized session data into `session` and restores workspace if available."""
+    try:
+        session.load_from_dict(data)
+    except Exception as e:
+        cprint(f"[Error loading session]: {e}\n", 1.0, 0.3, 0.3)
+        return False
+
+    saved_ws = data.get("workspace")
+    ws_note = ""
+    if saved_ws:
+        if os.path.isdir(saved_ws):
+            try:
+                set_workspace_root(saved_ws)
+            except Exception as e:
+                ws_note = f" (workspace unchanged: {e})"
+        else:
+            ws_note = f" (saved workspace '{data.get('workspace_label') or saved_ws}' no longer exists)"
+
+    turns = session.turn_count
+    turn_label = "1 turn" if turns == 1 else f"{turns} turns"
+    when = format_relative_time(session.updated_at)
+    cprint(
+        f"\n[Resumed '{session.display_title}' | {session.active_model_label} | "
+        f"{turn_label}, {when} | Workspace: {format_workspace_path()}{ws_note}]",
+        0.4, 0.8, 1.0,
+    )
+    _print_resume_preview(session)
+    ensure_provider_key(session.provider)
+    return True
+
+
+def handle_save_command(arg_str: str, session: AgentSession):
+    """Handles `/save [name]` to explicitly save (and optionally rename) the current session."""
+    name = (arg_str or "").strip().strip("\"'") or None
+    if session.turn_count == 0 and not name:
+        cprint("[Nothing to save yet — send a message first, or pass a name: /save <name>]\n", 1.0, 0.6, 0.0)
+        return
+    if _persist_session(session, name=name, quiet=False):
+        cprint(
+            f"[Saved session '{session.display_title}' (id: {session.session_id})]\n",
+            0.0, 0.8, 0.2,
+        )
+
+
+def handle_resume_command(arg_str: str, session: AgentSession) -> bool:
+    """Handles `/resume [last|#|name|id]` to restore a previously saved session."""
+    query = (arg_str or "").strip().strip("\"'")
+    saved = list_sessions()
+    if not saved:
+        cprint("[No saved sessions found]\n", 1.0, 0.6, 0.0)
+        return False
+
+    # Interactive picker when no argument (or explicit --pick) is provided
+    if not query or query in ("--pick", "-p", "pick"):
+        if is_pythonista:
+            labels = [format_session_summary(m, index=i + 1) for i, m in enumerate(saved[:30])]
+            choice = dialogs.list_dialog("Resume Session", labels)
+            if not choice:
+                cprint("[Cancelled — session unchanged]\n", 1.0, 0.6, 0.0)
+                return False
+            idx = labels.index(choice)
+            data = load_session_file(saved[idx]["_filepath"])
+            return _apply_resumed_session(session, data)
+        else:
+            print("\nSaved sessions:")
+            for i, meta in enumerate(saved[:20], 1):
+                print("  " + format_session_summary(meta, index=i))
+            try:
+                pick = input("Enter session # (or Enter to cancel): ").strip()
+            except (KeyboardInterrupt, EOFError):
+                pick = ""
+            if not pick:
+                cprint("[Cancelled — session unchanged]\n", 1.0, 0.6, 0.0)
+                return False
+            query = pick
+
+    data = find_session(query)
+    if not data:
+        cprint(f"[No saved session matching '{query}'. Use '/sessions' to list saved sessions.]\n", 1.0, 0.6, 0.0)
+        return False
+
+    return _apply_resumed_session(session, data)
+
+
+def handle_sessions_command(arg_str: str, session: AgentSession):
+    """Handles `/sessions` to list saved sessions, or `/sessions delete <#|name|id>` to delete one."""
+    raw = (arg_str or "").strip()
+    if raw:
+        sub_parts = raw.split(None, 1)
+        sub = sub_parts[0].lower()
+        target = sub_parts[1].strip().strip("\"'") if len(sub_parts) > 1 else ""
+        if sub in ("delete", "del", "rm", "remove"):
+            if not target:
+                cprint("Usage: /sessions delete <#|name|id>\n", 1.0, 0.6, 0.0)
+                return
+            deleted = delete_session(target)
+            if deleted:
+                title = deleted.get("title") or deleted.get("id")
+                cprint(f"[Deleted session '{title}' ({deleted.get('id')})]\n", 0.0, 0.8, 0.2)
+            else:
+                cprint(f"[No saved session matching '{target}']\n", 1.0, 0.6, 0.0)
+            return
+
+    saved = list_sessions()
+    if not saved:
+        cprint("[No saved sessions yet — sessions auto-save after each turn]\n", 0.5, 0.5, 0.5)
+        return
+
+    print(f"\nSaved sessions ({len(saved)}):")
+    for i, meta in enumerate(saved[:25], 1):
+        marker = "*" if meta.get("id") == session.session_id else " "
+        print(f" {marker} {format_session_summary(meta, index=i)}")
+    if len(saved) > 25:
+        print(f"   ... and {len(saved) - 25} more")
+    print("  Use '/resume <#>' or '/resume last' to resume, '/sessions delete <#>' to remove.\n")
+
+
 def handle_slash_command(cmd: str, session: AgentSession) -> bool:
     """Handles slash commands. Returns True if the input was handled as a command."""
     parts = cmd.strip().split()
@@ -225,9 +390,26 @@ def handle_slash_command(cmd: str, session: AgentSession) -> bool:
             handle_dir_command(raw_arg)
         return True
 
+    if verb == "/save":
+        _, _, raw_arg = cmd.strip().partition(" ")
+        handle_save_command(raw_arg, session)
+        return True
+
+    if verb in ("/resume", "/load"):
+        _, _, raw_arg = cmd.strip().partition(" ")
+        handle_resume_command(raw_arg, session)
+        return True
+
+    if verb == "/sessions":
+        _, _, raw_arg = cmd.strip().partition(" ")
+        handle_sessions_command(raw_arg, session)
+        return True
+
     if verb == "/clear":
+        if session.turn_count > 0:
+            _persist_session(session, quiet=True)
         session.reset()
-        cprint("[Session reset — starting fresh conversation]\n", 0.5, 0.5, 0.5)
+        cprint("[Started fresh conversation (previous session saved)]\n", 0.5, 0.5, 0.5)
         return True
 
     if verb == "/help":
@@ -329,12 +511,45 @@ def _get_active_editor_file(ws_root: str) -> str:
     return f"None (open file '{os.path.basename(ed_path)}' is outside current workspace)"
 
 
-def run_agent(default_provider: str = "gemini", default_model: str = None, initial_dir: str = None):
+def _parse_cli_startup(argv: list) -> tuple:
+    """Parses optional startup arguments: [dir] or --resume [target]. Returns (initial_dir, resume_target)."""
+    initial_dir = None
+    resume_target = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--resume", "-r"):
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                resume_target = argv[i + 1]
+                i += 2
+            else:
+                resume_target = "--pick"
+                i += 1
+        elif arg.startswith("--resume="):
+            resume_target = arg.split("=", 1)[1] or "--pick"
+            i += 1
+        elif initial_dir is None:
+            initial_dir = arg
+            i += 1
+        else:
+            i += 1
+    return initial_dir, resume_target
+
+
+def run_agent(
+    default_provider: str = "gemini",
+    default_model: str = None,
+    initial_dir: str = None,
+    resume: str = None,
+):
     MAX_TOOL_STEPS = 20
     session = AgentSession(provider=default_provider, model=default_model)
 
-    # Allow setting initial workspace via parameter or command-line argument
-    startup_dir = initial_dir or (sys.argv[1] if len(sys.argv) > 1 else None)
+    if initial_dir is None and resume is None:
+        startup_dir, startup_resume = _parse_cli_startup(sys.argv[1:])
+    else:
+        startup_dir, startup_resume = initial_dir, resume
+
     if startup_dir:
         try:
             set_workspace_root(startup_dir)
@@ -352,6 +567,20 @@ def run_agent(default_provider: str = "gemini", default_model: str = None, initi
     print("=== Pythonista Coding Agent (Gemini / Anthropic / OpenAI) ===")
     print_help(session)
 
+    if startup_resume:
+        handle_resume_command(startup_resume, session)
+    else:
+        saved = list_sessions(limit=1)
+        if saved:
+            latest = saved[0]
+            when = format_relative_time(latest.get("updated_at"))
+            turns = latest.get("turn_count", 0)
+            turn_label = "1 turn" if turns == 1 else f"{turns} turns"
+            cprint(
+                f"Tip: Type '/resume last' to continue '{latest.get('title')}' ({turn_label}, {when}), or '/resume' to pick.\n",
+                0.5, 0.5, 0.5,
+            )
+
     while True:
         turn_snapshot = session.snapshot()
         try:
@@ -365,6 +594,12 @@ def run_agent(default_provider: str = "gemini", default_model: str = None, initi
 
             cmd = user_input.strip()
             if cmd.lower() in ["quit", "exit"]:
+                if session.turn_count > 0:
+                    _persist_session(session, quiet=True)
+                    cprint(
+                        f"Saved '{session.display_title}' — resume anytime with '/resume last' or '/resume {session.session_id}'.",
+                        0.5, 0.5, 0.5,
+                    )
                 print("Goodbye!")
                 break
             if not cmd:
@@ -442,7 +677,17 @@ def run_agent(default_provider: str = "gemini", default_model: str = None, initi
             else:
                 cprint("\n[Stopped: Reached maximum tool call depth for a single turn.]\n", 1.0, 0.5, 0.0)
 
+            # Auto-save after each completed turn so iOS backgrounding never loses progress
+            if session.turn_count > 0:
+                _persist_session(session, quiet=True)
+
         except KeyboardInterrupt:
+            if session.turn_count > 0:
+                _persist_session(session, quiet=True)
+                cprint(
+                    f"\nSaved '{session.display_title}' — resume anytime with '/resume last'.",
+                    0.5, 0.5, 0.5,
+                )
             print("\nGoodbye!")
             break
         except requests.exceptions.RequestException as e:
