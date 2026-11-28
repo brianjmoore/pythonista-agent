@@ -1,0 +1,365 @@
+import os
+import sys
+import io
+import traceback
+import contextlib
+
+_AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _AGENT_DIR not in sys.path:
+    sys.path.insert(0, _AGENT_DIR)
+
+from skills_loader import SkillLibrary
+
+try:
+    import editor
+    is_pythonista = True
+except ImportError:
+    is_pythonista = False
+
+# Anchor documents root to the parent directory of 'agent/' (i.e. Documents/)
+DOCUMENTS_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
+WORKSPACE_ROOT = DOCUMENTS_ROOT
+
+# Progressive-disclosure Pythonista skill library (./skills next to skills_loader.py)
+SKILL_LIB = SkillLibrary()
+
+
+def get_workspace_root() -> str:
+    return WORKSPACE_ROOT
+
+
+def format_workspace_path(path: str = None) -> str:
+    """Returns a friendly display string for a workspace path (relative to Documents/ when inside it)."""
+    target = os.path.realpath(path or WORKSPACE_ROOT)
+    try:
+        if os.path.commonpath([DOCUMENTS_ROOT, target]) == DOCUMENTS_ROOT:
+            rel = os.path.relpath(target, DOCUMENTS_ROOT)
+            return "~/Documents" if rel == "." else f"~/Documents/{rel}"
+    except ValueError:
+        pass
+    local_docs = os.path.realpath(os.path.expanduser("~/Documents"))
+    try:
+        if os.path.commonpath([local_docs, target]) == local_docs:
+            rel = os.path.relpath(target, local_docs)
+            return "~/Documents (Local)" if rel == "." else f"~/Documents (Local)/{rel}"
+    except ValueError:
+        pass
+    return target
+
+
+def set_workspace_root(path: str) -> str:
+    """
+    Changes the active workspace directory.
+    Resolves relative paths against the current WORKSPACE_ROOT, or against DOCUMENTS_ROOT if prefixed with '~/Documents' or '/'.
+    Creates the directory if `mkdir` isn't used here—requires existing directory unless created first.
+    """
+    global WORKSPACE_ROOT
+    raw = (path or "").strip()
+    if not raw:
+        raise ValueError("Directory path cannot be empty.")
+
+    if raw in ("~", "~/Documents", "/"):
+        candidate = DOCUMENTS_ROOT
+    elif raw.startswith("~/Documents/"):
+        candidate = os.path.join(DOCUMENTS_ROOT, raw[len("~/Documents/"):])
+    elif raw.startswith("~"):
+        candidate = os.path.expanduser(raw)
+    elif os.path.isabs(raw):
+        candidate = raw
+    else:
+        # Resolve relative to current WORKSPACE_ROOT first; fallback to DOCUMENTS_ROOT if not found
+        cand_ws = os.path.join(WORKSPACE_ROOT, raw)
+        cand_docs = os.path.join(DOCUMENTS_ROOT, raw)
+        if os.path.isdir(cand_ws) or not os.path.isdir(cand_docs):
+            candidate = cand_ws
+        else:
+            candidate = cand_docs
+
+    target = os.path.realpath(candidate)
+    if not os.path.exists(target):
+        raise FileNotFoundError(f"Directory does not exist: '{raw}' (resolved to '{target}')")
+    if not os.path.isdir(target):
+        raise NotADirectoryError(f"Path is not a directory: '{raw}' (resolved to '{target}')")
+
+    WORKSPACE_ROOT = target
+    try:
+        os.chdir(WORKSPACE_ROOT)
+    except OSError:
+        pass
+    return WORKSPACE_ROOT
+
+
+def safe_path(filepath: str) -> str:
+    root = os.path.realpath(WORKSPACE_ROOT)
+    if filepath is None:
+        filepath = "."
+    raw = str(filepath).strip() or "."
+    if os.path.isabs(raw):
+        target = os.path.realpath(raw)
+    else:
+        target = os.path.realpath(os.path.join(root, raw))
+    try:
+        common = os.path.commonpath([root, target])
+    except ValueError:
+        common = ""
+    if common != root:
+        raise ValueError(
+            f"Access denied: '{filepath}' resolves outside the current workspace "
+            f"('{format_workspace_path(root)}')."
+        )
+    return target
+
+def tool_list_directory(dirpath="."):
+    target = safe_path(dirpath)
+    items = []
+    for entry in sorted(os.listdir(target)):
+        if entry.startswith('.'):
+            continue
+        full = os.path.join(target, entry)
+        items.append(f"{entry}/" if os.path.isdir(full) else entry)
+    return {"status": "success", "directory": dirpath, "items": items}
+
+def tool_read_local_file(filepath):
+    target = safe_path(filepath)
+    with open(target, 'r', encoding='utf-8') as f:
+        content = f.read()
+    return {"status": "success", "filepath": filepath, "file_content": content}
+
+def tool_write_local_file(filepath, content):
+    target = safe_path(filepath)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, 'w', encoding='utf-8') as f:
+        f.write(content)
+    if is_pythonista and editor.get_path() and os.path.abspath(editor.get_path()) == target:
+        editor.reload_files()
+    return {"status": "success", "message": f"Wrote {len(content)} chars to {filepath}"}
+
+def tool_patch_local_file(filepath, search_text, replace_text):
+    target = safe_path(filepath)
+    with open(target, 'r', encoding='utf-8') as f:
+        content = f.read()
+    count = content.count(search_text)
+    if count == 0:
+        return {"status": "error", "message": "search_text not found in file."}
+    if count > 1:
+        return {"status": "error", "message": f"search_text matched {count} times."}
+    
+    new_content = content.replace(search_text, replace_text, 1)
+    with open(target, 'w', encoding='utf-8') as f:
+        f.write(new_content)
+    if is_pythonista and editor.get_path() and os.path.abspath(editor.get_path()) == target:
+        editor.reload_files()
+    return {"status": "success", "message": f"Successfully patched {filepath}"}
+
+def tool_run_python_script(filepath):
+    target = safe_path(filepath)
+    script_dir = os.path.dirname(target)
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    prev_cwd = os.getcwd()
+    added_path = False
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+        added_path = True
+    try:
+        os.chdir(script_dir)
+        with open(target, 'r', encoding='utf-8') as f:
+            code = f.read()
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            exec(compile(code, target, 'exec'), {"__name__": "__main__", "__file__": target})
+        return {
+            "status": "success",
+            "stdout": stdout_buf.getvalue()[:4000],
+            "stderr": stderr_buf.getvalue()[:4000]
+        }
+    except (Exception, SystemExit):
+        return {
+            "status": "error",
+            "stdout": stdout_buf.getvalue()[:2000],
+            "traceback": traceback.format_exc()[-4000:]
+        }
+    finally:
+        try:
+            os.chdir(WORKSPACE_ROOT)
+        except OSError:
+            try:
+                os.chdir(prev_cwd)
+            except OSError:
+                pass
+        if added_path and script_dir in sys.path:
+            sys.path.remove(script_dir)
+
+def tool_run_python_code(code):
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    prev_cwd = os.getcwd()
+    ws_root = get_workspace_root()
+    added_path = False
+    if ws_root not in sys.path:
+        sys.path.insert(0, ws_root)
+        added_path = True
+    try:
+        os.chdir(ws_root)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            exec(compile(code, "<string>", "exec"), {"__name__": "__main__"})
+        return {
+            "status": "success",
+            "stdout": stdout_buf.getvalue()[:4000],
+            "stderr": stderr_buf.getvalue()[:4000]
+        }
+    except (Exception, SystemExit):
+        return {
+            "status": "error",
+            "stdout": stdout_buf.getvalue()[:2000],
+            "stderr": stderr_buf.getvalue()[:2000],
+            "traceback": traceback.format_exc()[-4000:]
+        }
+    finally:
+        try:
+            os.chdir(ws_root)
+        except OSError:
+            try:
+                os.chdir(prev_cwd)
+            except OSError:
+                pass
+        if added_path and ws_root in sys.path:
+            sys.path.remove(ws_root)
+
+def tool_read_skill(path: str = ""):
+    return SKILL_LIB.handle_tool(SKILL_LIB.READ_TOOL, {"path": path})
+
+def tool_list_skill_files(skill: str = None):
+    return SKILL_LIB.handle_tool(SKILL_LIB.LIST_TOOL, {"skill": skill})
+
+TOOL_DISPATCH = {
+    "list_directory": tool_list_directory,
+    "read_local_file": tool_read_local_file,
+    "write_local_file": tool_write_local_file,
+    "patch_local_file": tool_patch_local_file,
+    "run_python_script": tool_run_python_script,
+    "run_python_code": tool_run_python_code,
+    SKILL_LIB.READ_TOOL: tool_read_skill,
+    SKILL_LIB.LIST_TOOL: tool_list_skill_files,
+}
+
+# Base tool definitions (also used directly by Gemini Interactions API)
+BASE_TOOLS = [
+    {
+        "type": "function",
+        "name": "list_directory",
+        "description": "Lists files and folders in a relative workspace directory.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "dirpath": {"type": "string", "description": "Relative directory path, defaults to '.'"}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "name": "read_local_file",
+        "description": "Reads the text content of a local file in the workspace.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filepath": {"type": "string", "description": "Relative path of the file to read, e.g., 'script.py'"}
+            },
+            "required": ["filepath"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "write_local_file",
+        "description": "Creates a new file or completely overwrites an existing file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filepath": {"type": "string", "description": "Relative path of the file to write."},
+                "content": {"type": "string", "description": "Complete text content to write."}
+            },
+            "required": ["filepath", "content"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "patch_local_file",
+        "description": "Replaces an exact unique block of text in an existing file without rewriting the whole file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filepath": {"type": "string", "description": "Relative path of the file to patch."},
+                "search_text": {"type": "string", "description": "Exact existing lines to find (must match uniquely)."},
+                "replace_text": {"type": "string", "description": "New lines to replace search_text with."}
+            },
+            "required": ["filepath", "search_text", "replace_text"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "run_python_script",
+        "description": "Executes a local Python script and captures its stdout, stderr, or exception traceback.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filepath": {"type": "string", "description": "Relative path of the Python script to run."}
+            },
+            "required": ["filepath"]
+        }
+    },
+    {
+        "type": "function",
+        "name": "run_python_code",
+        "description": "Executes arbitrary temporary Python code directly in memory without creating a file, capturing stdout, stderr, or exception traceback.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Python source code to execute."}
+            },
+            "required": ["code"]
+        }
+    }
+]
+
+SKILL_TOOLS = [
+    {
+        "type": "function",
+        "name": s["name"],
+        "description": s["description"],
+        "parameters": s["input_schema"],
+    }
+    for s in SKILL_LIB.tool_schemas(style="anthropic")
+]
+
+TOOLS = BASE_TOOLS + SKILL_TOOLS
+
+
+def get_tools_for_provider(provider: str) -> list:
+    """Returns tool definitions formatted for the specified provider ('gemini', 'openai', 'anthropic')."""
+    provider = provider.lower()
+    if provider in ("gemini", "openai"):
+        return TOOLS
+    elif provider == "anthropic":
+        return [
+            {
+                "name": t["name"],
+                "description": t["description"],
+                "input_schema": t["parameters"],
+            }
+            for t in TOOLS
+        ]
+    else:
+        raise ValueError(f"Unsupported provider: {provider}")
+
+
+if __name__ == "__main__":
+    # Hot-update live loaded 'tools' module if running inside an active agent session
+    live_tools = sys.modules.get("tools")
+    if live_tools is not None:
+        live_tools.tool_run_python_code = tool_run_python_code
+        live_tools.TOOL_DISPATCH.update(TOOL_DISPATCH)
+        live_tools.TOOLS[:] = TOOLS
+        print("Hot-loaded 'run_python_code' into active agent session.")
+    res = tool_run_python_code("print(2 + 2)")
+    print("Self-test result:", res)
+
+

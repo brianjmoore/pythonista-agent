@@ -1,0 +1,514 @@
+import copy
+import json
+import os
+import random
+import sys
+import time
+import keychain
+import requests
+
+try:
+    import console
+    is_pythonista = True
+except ImportError:
+    is_pythonista = False
+
+import importlib
+import tools as _tools_mod
+if not hasattr(_tools_mod, "get_tools_for_provider"):
+    importlib.reload(_tools_mod)
+from tools import get_tools_for_provider
+
+INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
+OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
+OPENAI_MODELS_URL = "https://api.openai.com/v1/models"
+ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_MODELS_URL = "https://api.anthropic.com/v1/models"
+
+PROVIDER_MODELS = {
+    "gemini": [
+        "gemini-4-argon",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+    ],
+    "anthropic": [
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-1",
+        "claude-sonnet-5",
+    ],
+    "openai": [
+        "gpt-6.1-sol",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.4-mini",
+    ],
+}
+
+# Backwards compatibility constant
+MODELS = PROVIDER_MODELS["gemini"]
+
+ENV_KEY_NAMES = {
+    "gemini": "GEMINI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+}
+
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
+
+
+def cprint(text: str, r=None, g=None, b=None):
+    if is_pythonista and r is not None:
+        console.set_color(r, g, b)
+    print(text)
+    if is_pythonista and r is not None:
+        console.set_color()
+
+
+def get_api_key(provider: str, required: bool = True) -> str:
+    """Fetches the API key for a provider from Pythonista keychain or environment variables."""
+    provider = provider.lower()
+    key = keychain.get_password(provider, "api_key")
+    if not key:
+        env_var = ENV_KEY_NAMES.get(provider, f"{provider.upper()}_API_KEY")
+        key = os.environ.get(env_var)
+    if not key and required:
+        raise RuntimeError(
+            f"No API key found for '{provider}'. "
+            f"Use '/key {provider} <YOUR_API_KEY>' or keychain.set_password('{provider}', 'api_key', ...)"
+        )
+    return key
+
+
+def set_api_key(provider: str, api_key: str):
+    """Stores the API key for a provider in Pythonista's keychain."""
+    provider = provider.lower()
+    if provider not in PROVIDER_MODELS:
+        raise ValueError(f"Unknown provider '{provider}'. Choose from: {', '.join(PROVIDER_MODELS)}")
+    keychain.set_password(provider, "api_key", api_key.strip())
+
+
+def fetch_provider_models(provider: str) -> list:
+    """Queries the provider's live /models endpoint and returns a list of available model IDs."""
+    provider = provider.lower()
+    api_key = get_api_key(provider, required=True)
+
+    if provider == "gemini":
+        resp = requests.get(
+            GEMINI_MODELS_URL,
+            headers={"x-goog-api-key": api_key},
+            params={"pageSize": 100},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        models = []
+        for m in resp.json().get("models", []):
+            methods = m.get("supportedGenerationMethods", [])
+            name = m.get("name", "").replace("models/", "")
+            if "generateContent" in methods and not any(
+                x in name for x in ("tts", "image", "embedding", "veo", "lyria", "aqa", "transcribe", "live")
+            ):
+                models.append(name)
+        return models
+
+    elif provider == "anthropic":
+        resp = requests.get(
+            ANTHROPIC_MODELS_URL,
+            headers={
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return [m.get("id") for m in resp.json().get("data", []) if m.get("id")]
+
+    elif provider == "openai":
+        resp = requests.get(
+            OPENAI_MODELS_URL,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json().get("data", [])
+        data.sort(key=lambda x: x.get("created", 0), reverse=True)
+        models = []
+        for m in data:
+            mid = m.get("id", "")
+            if any(mid.startswith(p) for p in ("gpt-", "o1", "o3", "o4", "o5")) and not any(
+                x in mid for x in ("audio", "realtime", "transcribe", "tts", "search", "image", "instruct", "live")
+            ):
+                models.append(mid)
+        return models
+
+    else:
+        raise ValueError(f"Unknown provider '{provider}'. Choose from: {', '.join(PROVIDER_MODELS)}")
+
+
+def _post_with_retries(
+    url: str,
+    headers: dict,
+    payload_builder,
+    models: list,
+    max_retries_per_model: int = 3,
+) -> dict:
+    """Generic HTTP POST helper with exponential backoff and model fallback."""
+    last_error = None
+    for idx, model_name in enumerate(models):
+        request_body = payload_builder(model_name)
+
+        for attempt in range(1, max_retries_per_model + 1):
+            try:
+                response = requests.post(
+                    url,
+                    headers=headers,
+                    json=request_body,
+                    timeout=180,
+                )
+
+                if response.status_code in RETRYABLE_STATUS_CODES:
+                    try:
+                        err_json = response.json().get("error", {})
+                        err_msg = (
+                            err_json.get("message")
+                            if isinstance(err_json, dict)
+                            else str(err_json)
+                        ) or response.reason
+                    except Exception:
+                        err_msg = response.reason
+
+                    wait = (2 ** (attempt - 1)) + random.uniform(0.2, 0.8)
+                    cprint(
+                        f"  [HTTP {response.status_code} on {model_name}: {err_msg} "
+                        f"— retrying in {wait:.1f}s ({attempt}/{max_retries_per_model})]",
+                        1.0, 0.6, 0.0,
+                    )
+                    time.sleep(wait)
+                    last_error = requests.exceptions.HTTPError(
+                        f"{response.status_code} {err_msg} (model: {model_name})"
+                    )
+                    continue
+
+                if not response.ok:
+                    try:
+                        err_json = response.json().get("error", {})
+                        err_msg = (
+                            err_json.get("message")
+                            if isinstance(err_json, dict)
+                            else str(err_json)
+                        ) or response.text
+                    except Exception:
+                        err_msg = response.text or response.reason
+                    raise requests.exceptions.HTTPError(
+                        f"HTTP {response.status_code} ({model_name}): {err_msg}",
+                        response=response,
+                    )
+
+                return response.json()
+
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                wait = (2 ** (attempt - 1)) + random.uniform(0.2, 0.8)
+                cprint(
+                    f"  [Connection/Timeout on {model_name} — retrying in {wait:.1f}s]",
+                    1.0, 0.6, 0.0,
+                )
+                time.sleep(wait)
+                last_error = e
+            except requests.exceptions.HTTPError as e:
+                last_error = e
+                # If a model name isn't found (404) or inaccessible, allow fallback to next model
+                if e.response is not None and e.response.status_code in (400, 404) and len(models) > 1:
+                    break
+                raise
+
+        if idx < len(models) - 1:
+            cprint(f"  [{model_name} unavailable, falling back to next model...]", 1.0, 0.5, 0.0)
+
+    raise last_error or RuntimeError("All configured models failed to respond.")
+
+
+def call_interactions_api(payload: dict, max_retries_per_model: int = 3, models: list = None) -> dict:
+    """Calls the Gemini Interactions API with exponential backoff and model fallback."""
+    api_key = get_api_key("gemini")
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
+    target_models = models or PROVIDER_MODELS["gemini"]
+    return _post_with_retries(
+        url=INTERACTIONS_URL,
+        headers=headers,
+        payload_builder=lambda m: {**payload, "model": m},
+        models=target_models,
+        max_retries_per_model=max_retries_per_model,
+    )
+
+
+def _extract_gemini_step_text(step: dict) -> str:
+    if "text" in step and isinstance(step["text"], str):
+        return step["text"]
+    texts = []
+    for item in step.get("content", []):
+        if isinstance(item, dict) and "text" in item:
+            texts.append(item["text"])
+    return "".join(texts)
+
+
+class AgentSession:
+    """Manages conversation state and API calls across Gemini, Anthropic, and OpenAI."""
+
+    def __init__(self, provider: str = "gemini", model: str = None):
+        self.provider = provider.lower()
+        if self.provider not in PROVIDER_MODELS:
+            raise ValueError(f"Unsupported provider: {self.provider}")
+        self.model = model  # If None, uses PROVIDER_MODELS[self.provider] with fallback
+        self.last_interaction_id = None  # Used by Gemini stateful Interactions API
+        self.messages = []  # Used by OpenAI and Anthropic
+
+    @property
+    def active_model_label(self) -> str:
+        if self.model:
+            return f"{self.provider}:{self.model}"
+        default_primary = PROVIDER_MODELS[self.provider][0]
+        return f"{self.provider}:{default_primary} (auto-fallback)"
+
+    def get_models_to_try(self) -> list:
+        if self.model:
+            return [self.model]
+        return PROVIDER_MODELS[self.provider]
+
+    def reset(self):
+        self.last_interaction_id = None
+        self.messages = []
+
+    def set_provider(self, provider: str, model: str = None):
+        provider = provider.lower()
+        if provider not in PROVIDER_MODELS:
+            raise ValueError(
+                f"Unknown provider '{provider}'. Available: {', '.join(PROVIDER_MODELS)}"
+            )
+        self.provider = provider
+        self.model = model
+        self.reset()
+
+    def set_model(self, model: str = None):
+        self.model = model
+
+    def snapshot(self) -> dict:
+        return {
+            "last_interaction_id": self.last_interaction_id,
+            "messages": copy.deepcopy(self.messages),
+        }
+
+    def restore(self, snap: dict):
+        self.last_interaction_id = snap.get("last_interaction_id")
+        self.messages = copy.deepcopy(snap.get("messages", []))
+
+    def send_user_message(self, user_input: str, sys_prompt: str) -> dict:
+        """Sends a user message and returns normalized {'text': str, 'tool_calls': list}."""
+        if self.provider == "gemini":
+            return self._send_gemini(user_input, sys_prompt)
+        elif self.provider == "anthropic":
+            self.messages.append({"role": "user", "content": user_input})
+            return self._call_anthropic(sys_prompt)
+        elif self.provider == "openai":
+            return self._send_openai(user_input, sys_prompt)
+        else:
+            raise ValueError(f"Unsupported provider: {self.provider}")
+
+    def send_tool_results(self, tool_results: list, sys_prompt: str) -> dict:
+        """
+        Sends tool execution results back to the model and returns normalized
+        {'text': str, 'tool_calls': list}.
+        Each item in tool_results has: {'call_id', 'name', 'is_error', 'result'}
+        """
+        if self.provider == "gemini":
+            func_results_input = [
+                {
+                    "type": "function_result",
+                    "call_id": r["call_id"],
+                    "name": r["name"],
+                    "is_error": r["is_error"],
+                    "result": r["result"],
+                }
+                for r in tool_results
+            ]
+            return self._send_gemini(func_results_input, sys_prompt)
+
+        elif self.provider == "anthropic":
+            blocks = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": r["call_id"],
+                    "content": r["result"] if isinstance(r["result"], str) else json.dumps(r["result"]),
+                    "is_error": r["is_error"],
+                }
+                for r in tool_results
+            ]
+            self.messages.append({"role": "user", "content": blocks})
+            return self._call_anthropic(sys_prompt)
+
+        elif self.provider == "openai":
+            func_outputs = [
+                {
+                    "type": "function_call_output",
+                    "call_id": r["call_id"],
+                    "output": r["result"] if isinstance(r["result"], str) else json.dumps(r["result"]),
+                }
+                for r in tool_results
+            ]
+            return self._send_openai(func_outputs, sys_prompt)
+
+        else:
+            raise ValueError(f"Unsupported provider: {self.provider}")
+
+    def _send_gemini(self, current_input, sys_prompt: str) -> dict:
+        payload = {
+            "input": current_input,
+            "tools": get_tools_for_provider("gemini"),
+            "system_instruction": sys_prompt,
+            "generation_config": {"thinking_level": "medium"},
+        }
+        if self.last_interaction_id:
+            payload["previous_interaction_id"] = self.last_interaction_id
+
+        data = call_interactions_api(payload, models=self.get_models_to_try())
+        self.last_interaction_id = data.get("id", self.last_interaction_id)
+        steps = data.get("steps", [])
+
+        texts = []
+        for s in steps:
+            if s.get("type") == "model_output":
+                txt = _extract_gemini_step_text(s).strip()
+                if txt:
+                    texts.append(txt)
+
+        if not texts and data.get("output_text", "").strip():
+            texts.append(data["output_text"].strip())
+
+        tool_calls = []
+        for s in steps:
+            if s.get("type") == "function_call":
+                fargs = s.get("arguments") or {}
+                if isinstance(fargs, str):
+                    fargs = json.loads(fargs)
+                tool_calls.append(
+                    {
+                        "id": s.get("id"),
+                        "name": s.get("name"),
+                        "arguments": fargs,
+                    }
+                )
+
+        return {"text": "\n\n".join(texts), "tool_calls": tool_calls}
+
+    def _call_anthropic(self, sys_prompt: str) -> dict:
+        api_key = get_api_key("anthropic")
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        tools = get_tools_for_provider("anthropic")
+
+        def build_payload(model_name: str) -> dict:
+            return {
+                "model": model_name,
+                "max_tokens": 8192,
+                "system": sys_prompt,
+                "tools": tools,
+                "messages": self.messages,
+            }
+
+        data = _post_with_retries(
+            url=ANTHROPIC_MESSAGES_URL,
+            headers=headers,
+            payload_builder=build_payload,
+            models=self.get_models_to_try(),
+        )
+
+        content_blocks = data.get("content", [])
+        self.messages.append({"role": "assistant", "content": content_blocks})
+
+        texts = []
+        tool_calls = []
+        for block in content_blocks:
+            btype = block.get("type")
+            if btype == "text":
+                txt = block.get("text", "").strip()
+                if txt:
+                    texts.append(txt)
+            elif btype == "tool_use":
+                fargs = block.get("input") or {}
+                if isinstance(fargs, str):
+                    fargs = json.loads(fargs)
+                tool_calls.append(
+                    {
+                        "id": block.get("id"),
+                        "name": block.get("name"),
+                        "arguments": fargs,
+                    }
+                )
+
+        return {"text": "\n\n".join(texts), "tool_calls": tool_calls}
+
+    def _send_openai(self, current_input, sys_prompt: str) -> dict:
+        api_key = get_api_key("openai")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        }
+        tools = get_tools_for_provider("openai")
+
+        def build_payload(model_name: str) -> dict:
+            payload = {
+                "model": model_name,
+                "instructions": sys_prompt,
+                "input": current_input,
+                "tools": tools,
+            }
+            if self.last_interaction_id:
+                payload["previous_response_id"] = self.last_interaction_id
+            return payload
+
+        data = _post_with_retries(
+            url=OPENAI_RESPONSES_URL,
+            headers=headers,
+            payload_builder=build_payload,
+            models=self.get_models_to_try(),
+        )
+
+        self.last_interaction_id = data.get("id", self.last_interaction_id)
+
+        texts = []
+        tool_calls = []
+        for item in data.get("output", []):
+            itype = item.get("type")
+            if itype == "message":
+                for c in item.get("content", []):
+                    if c.get("type") in ("output_text", "text") and c.get("text"):
+                        txt = c["text"].strip()
+                        if txt:
+                            texts.append(txt)
+            elif itype == "function_call":
+                raw_args = item.get("arguments") or "{}"
+                fargs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                tool_calls.append(
+                    {
+                        "id": item.get("call_id") or item.get("id"),
+                        "name": item.get("name"),
+                        "arguments": fargs,
+                    }
+                )
+
+        if not texts and isinstance(data.get("output_text"), str) and data["output_text"].strip():
+            texts.append(data["output_text"].strip())
+
+        return {"text": "\n\n".join(texts), "tool_calls": tool_calls}
