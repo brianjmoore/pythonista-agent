@@ -21,6 +21,7 @@ from tools import (
     TOOL_DISPATCH,
     format_workspace_path,
     get_workspace_root,
+    is_self_edit_mode,
 )
 
 
@@ -42,8 +43,14 @@ def get_active_editor_file(ws_root: str = None) -> str:
 def build_system_prompt(ws_root: str = None) -> str:
     ws_root = ws_root or get_workspace_root()
     active_file = get_active_editor_file(ws_root)
+    self_edit_note = (
+        "Self-Edit Mode is active: you are editing the Pythonista Coding Agent's own source code. "
+        if is_self_edit_mode(ws_root)
+        else ""
+    )
     base_sys_prompt = (
         "You are an expert Python assistant running inside the Pythonista iOS app. "
+        f"{self_edit_note}"
         f"Current workspace root: '{ws_root}' ({format_workspace_path(ws_root)}). "
         f"Currently open file in editor: '{active_file}'. "
         "All file and script tools operate relative to the current workspace root and block access outside it. "

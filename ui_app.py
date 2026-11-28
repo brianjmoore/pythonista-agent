@@ -48,9 +48,15 @@ from sessions import (
     load_session_file,
 )
 from tools import (
+    AGENT_DIR,
     DOCUMENTS_ROOT,
+    PROJECTS_ROOT,
+    enter_self_edit_mode,
+    exit_self_edit_mode,
     format_workspace_path,
+    get_previous_workspace,
     get_workspace_root,
+    is_self_edit_mode,
     safe_path,
     set_workspace_root,
 )
@@ -1069,6 +1075,7 @@ class AgentChatView(ui.View):
             {"input": "\r", "modifiers": "cmd", "title": "Send Message"},
             {"input": "N", "modifiers": "cmd", "title": "New Chat"},
             {"input": "O", "modifiers": "cmd", "title": "Sessions"},
+            {"input": "E", "modifiers": "cmd,shift", "title": "Toggle Self-Edit Mode"},
             {"input": "esc", "modifiers": "", "title": "Dismiss Keyboard"},
         ]
 
@@ -1082,6 +1089,12 @@ class AgentChatView(ui.View):
             self._new_chat(None)
         elif inp == "O" and "cmd" in mods:
             self._open_sessions(None)
+        elif inp == "E" and "cmd" in mods and "shift" in mods:
+            if not self._working:
+                if is_self_edit_mode() and get_previous_workspace():
+                    self._exit_self_edit()
+                else:
+                    self._enter_self_edit()
         elif inp == "esc":
             self.input_tv.end_editing()
 
@@ -1110,10 +1123,24 @@ class AgentChatView(ui.View):
             model_label = model_label[:23] + "…"
         self.model_btn.title = f"{model_label} ▾"
 
-        ws_label = format_workspace_path()
-        if len(ws_label) > 28:
-            ws_label = "…" + ws_label[-27:]
-        self.ws_btn.title = f"{ws_label} ▾"
+        if is_self_edit_mode():
+            ws_label = format_workspace_path()
+            short_label = ws_label.replace("Self-Edit (Agent)", "🛠 Self-Edit")
+            if len(short_label) > 28:
+                short_label = "…" + short_label[-27:]
+            self.ws_btn.title = f"{short_label} ▾"
+            self.ws_btn.font = ("<system-bold>", 12)
+            self.ws_btn.tint_color = self.colors["accent"]
+            self.ws_btn.border_color = self.colors["accent"]
+            self.ws_btn.border_width = 1
+        else:
+            ws_label = format_workspace_path()
+            if len(ws_label) > 28:
+                ws_label = "…" + ws_label[-27:]
+            self.ws_btn.title = f"{ws_label} ▾"
+            self.ws_btn.font = ("<system>", 12)
+            self.ws_btn.tint_color = self.colors["text"]
+            self.ws_btn.border_width = 0
 
     def _on_composer_changed(self):
         txt = self.input_tv.text or ""
@@ -1481,7 +1508,8 @@ class AgentChatView(ui.View):
         if verb == "/help":
             help_md = (
                 "**Commands** (or use the top buttons):\n"
-                "- `/dir [path]` — change workspace directory\n"
+                "- `/self [back]` — switch to Self-Edit mode (agent repo) or return\n"
+                "- `/dir [path]` — change workspace directory (supports `@self`)\n"
                 "- `/save [name]` — save or rename current session\n"
                 "- `/resume [last|#|name]` — resume a saved session\n"
                 "- `/provider <gemini|anthropic|openai> [model]` — switch provider\n"
@@ -1492,6 +1520,14 @@ class AgentChatView(ui.View):
             self._ui(lambda: self._eval_js(
                 f"window.appendAssistant({json.dumps(render_markdown_html(help_md))});"
             ))
+            return
+
+        if verb in ("/self", "/agent", "/self-edit"):
+            arg = parts[1].lower() if len(parts) >= 2 else ""
+            if arg in ("back", "exit", "off", "return"):
+                self._ui(self._exit_self_edit)
+            else:
+                self._ui(self._enter_self_edit)
             return
 
         if verb in ("/dir", "/cd", "/pwd", "/workspace"):
@@ -1638,23 +1674,98 @@ class AgentChatView(ui.View):
         self._refresh_header()
         self._render_session_history(initial_notice="Started a new conversation.")
 
+    def _enter_self_edit(self):
+        if self._working:
+            console.hud_alert("Stop current turn first", "error", 1.0)
+            return
+        already = is_self_edit_mode() and os.path.realpath(get_workspace_root()) == AGENT_DIR
+        enter_self_edit_mode()
+        self._refresh_header()
+        prev = get_previous_workspace()
+        if already:
+            msg = "Already in Self-Edit mode (Agent Repo)."
+        elif prev:
+            msg = f"Entered Self-Edit mode (Agent Repo). Use '/self back' to return to {format_workspace_path(prev)}."
+        else:
+            msg = "Entered Self-Edit mode (Agent Repo)."
+        self._eval_js(f"window.appendNotice({json.dumps(html.escape(msg))}, 'ok');")
+
+    def _exit_self_edit(self):
+        if self._working:
+            console.hud_alert("Stop current turn first", "error", 1.0)
+            return
+        try:
+            new_ws = exit_self_edit_mode()
+            self._refresh_header()
+            msg = f"Returned to workspace: {format_workspace_path(new_ws)}"
+            self._eval_js(f"window.appendNotice({json.dumps(html.escape(msg))}, 'ok');")
+        except ValueError:
+            self._eval_js(
+                "window.appendNotice('No previous workspace to return to. Tap the workspace bar to pick one.', 'warn');"
+            )
+
     @ui.in_background
     def _pick_workspace(self, sender):
         if self._working:
             console.hud_alert("Stop current turn first", "error", 1.0)
             return
         current_ws = get_workspace_root()
-        rel_dirs = _list_available_dirs(DOCUMENTS_ROOT, max_depth=3)
-        items = ["+ Create New Folder..."]
+        in_self = is_self_edit_mode(current_ws)
+        prev_ws = get_previous_workspace()
+
+        items = []
+        if in_self:
+            items.append("✓ Self-Edit Agent (current)")
+            if prev_ws:
+                items.append(f"↩ Return to {format_workspace_path(prev_ws)}")
+        else:
+            items.append("🛠 Self-Edit Agent (Agent Repo)")
+
+        items.append("📁 Standalone Projects...")
+        items.append("+ Create New Folder...")
         if current_ws != DOCUMENTS_ROOT:
             items.append(".. (Parent directory)")
+
+        rel_dirs = _list_available_dirs(DOCUMENTS_ROOT, max_depth=3)
         for d in rel_dirs:
+            full = DOCUMENTS_ROOT if d == "." else os.path.join(DOCUMENTS_ROOT, d)
+            if os.path.realpath(full) == AGENT_DIR:
+                continue
             items.append("~/Documents" if d == "." else f"~/Documents/{d}")
+
         choice = dialogs.list_dialog("Select Workspace", items)
         if not choice:
             return
         try:
-            if choice == "+ Create New Folder...":
+            if choice.startswith("✓ Self-Edit Agent"):
+                if os.path.realpath(current_ws) != AGENT_DIR:
+                    self._ui(self._enter_self_edit)
+                return
+            if choice.startswith("🛠 Self-Edit Agent"):
+                self._ui(self._enter_self_edit)
+                return
+            if choice.startswith("↩ Return to "):
+                self._ui(self._exit_self_edit)
+                return
+            if choice == "📁 Standalone Projects...":
+                os.makedirs(PROJECTS_ROOT, exist_ok=True)
+                existing = sorted(
+                    d for d in os.listdir(PROJECTS_ROOT)
+                    if os.path.isdir(os.path.join(PROJECTS_ROOT, d)) and not d.startswith(".")
+                )
+                proj = dialogs.list_dialog("Standalone Projects", ["+ New Project..."] + existing)
+                if not proj:
+                    return
+                if proj == "+ New Project...":
+                    name = console.input_alert("New Project", "Enter project folder name:", "", "Create").strip()
+                    if not name:
+                        return
+                    target = os.path.join(PROJECTS_ROOT, name)
+                    os.makedirs(target, exist_ok=True)
+                else:
+                    target = os.path.join(PROJECTS_ROOT, proj)
+                new_ws = set_workspace_root(target)
+            elif choice == "+ Create New Folder...":
                 folder = console.input_alert("New Workspace Folder", "Relative to current workspace:", "", "Create").strip()
                 if not folder:
                     return
@@ -1749,20 +1860,39 @@ class AgentChatView(ui.View):
 
     @ui.in_background
     def _open_menu(self, sender):
+        in_self = is_self_edit_mode()
+        prev_ws = get_previous_workspace()
+        if in_self and prev_ws:
+            self_item = f"↩ Exit Self-Edit ({format_workspace_path(prev_ws)})"
+        elif in_self:
+            self_item = "✓ Self-Edit Mode (Active)"
+        else:
+            self_item = "🛠 Self-Edit Agent"
+
         choice = dialogs.list_dialog(
             "Agent Menu",
             [
+                self_item,
+                "Switch Workspace",
+                "Switch Provider / Model",
                 "Rename Session",
                 "Manage API Keys",
                 "Copy Conversation Markdown",
-                "Switch Provider / Model",
-                "Switch Workspace",
                 "New Chat",
             ],
         )
         if not choice:
             return
-        if choice == "Rename Session":
+        if choice == "🛠 Self-Edit Agent":
+            self._ui(self._enter_self_edit)
+        elif choice.startswith("↩ Exit Self-Edit"):
+            self._ui(self._exit_self_edit)
+        elif choice == "✓ Self-Edit Mode (Active)":
+            if os.path.realpath(get_workspace_root()) != AGENT_DIR:
+                self._ui(self._enter_self_edit)
+            else:
+                console.hud_alert("Already in Self-Edit mode", "success", 0.9)
+        elif choice == "Rename Session":
             try:
                 new_name = console.input_alert(
                     "Rename Session",

@@ -44,18 +44,24 @@ from sessions import (
     save_session,
 )
 from tools import (
+    AGENT_DIR,
     DOCUMENTS_ROOT,
     SKILL_LIB,
     TOOL_DISPATCH,
+    enter_self_edit_mode,
+    exit_self_edit_mode,
     format_workspace_path,
+    get_previous_workspace,
     get_workspace_root,
+    is_self_edit_mode,
     set_workspace_root,
 )
 
 
 def print_help(session: AgentSession):
     print("Commands:")
-    print("  /dir [path|--pick|--mkdir <path>]           - Show or change workspace directory")
+    print("  /self [back]                                - Switch to Self-Edit mode (agent repo) or return")
+    print("  /dir [path|--pick|--mkdir <path>]           - Show or change workspace directory (supports @self)")
     print("  /save [name]                                - Save current session (auto-saves every turn)")
     print("  /resume [last|#|name|id]                    - Resume a saved session (picker if no arg)")
     print("  /sessions [delete <#|name|id>]              - List or delete saved sessions")
@@ -165,28 +171,42 @@ def handle_dir_command(arg_str: str):
         if not is_pythonista:
             cprint("[Interactive picker requires Pythonista; pass a path instead: /dir <path>]\n", 1.0, 0.6, 0.0)
             return
-        rel_dirs = _list_available_dirs(DOCUMENTS_ROOT, max_depth=3)
-        items = [
-            f"~/Documents ({'current' if current_ws == DOCUMENTS_ROOT else 'root'})"
-            if d == "."
-            else f"~/Documents/{d}"
-            for d in rel_dirs
-        ]
+        in_self = is_self_edit_mode(current_ws)
+        prev_ws = get_previous_workspace()
+        items = []
+        if in_self:
+            items.append("✓ Self-Edit Agent (current)")
+            if prev_ws:
+                items.append(f"↩ Return to {format_workspace_path(prev_ws)}")
+        else:
+            items.append("🛠 Self-Edit Agent (Agent Repo)")
         if current_ws != DOCUMENTS_ROOT:
-            parent_rel = os.path.relpath(os.path.dirname(current_ws), DOCUMENTS_ROOT)
-            items.insert(0, ".. (Parent directory)")
+            items.append(".. (Parent directory)")
+        rel_dirs = _list_available_dirs(DOCUMENTS_ROOT, max_depth=3)
+        for d in rel_dirs:
+            full = DOCUMENTS_ROOT if d == "." else os.path.join(DOCUMENTS_ROOT, d)
+            if os.path.realpath(full) == AGENT_DIR:
+                continue
+            items.append(
+                f"~/Documents ({'current' if current_ws == DOCUMENTS_ROOT else 'root'})"
+                if d == "."
+                else f"~/Documents/{d}"
+            )
         choice = dialogs.list_dialog("Select Workspace Directory", items)
         if not choice:
             cprint("[Cancelled — workspace unchanged]\n", 1.0, 0.6, 0.0)
             return
-        if choice.startswith(".."):
-            target_arg = ".."
-        elif choice.startswith("~/Documents ("):
-            target_arg = "~/Documents"
-        else:
-            target_arg = choice
         try:
-            new_ws = set_workspace_root(target_arg)
+            if choice.startswith("✓ Self-Edit Agent") or choice.startswith("🛠 Self-Edit Agent"):
+                new_ws = enter_self_edit_mode()
+            elif choice.startswith("↩ Return to "):
+                new_ws = exit_self_edit_mode()
+            elif choice.startswith(".."):
+                new_ws = set_workspace_root("..")
+            elif choice.startswith("~/Documents ("):
+                new_ws = set_workspace_root("~/Documents")
+            else:
+                new_ws = set_workspace_root(choice)
             cprint(f"[Workspace set to: {format_workspace_path(new_ws)}]\n", 0.0, 0.8, 0.2)
         except Exception as e:
             cprint(f"[Error changing directory]: {e}\n", 1.0, 0.3, 0.3)
@@ -381,6 +401,21 @@ def handle_slash_command(cmd: str, session: AgentSession) -> bool:
         return False
 
     verb = parts[0].lower()
+
+    if verb in ("/self", "/agent", "/self-edit"):
+        arg = parts[1].lower() if len(parts) >= 2 else ""
+        if arg in ("back", "exit", "off", "return"):
+            try:
+                new_ws = exit_self_edit_mode()
+                cprint(f"[Returned to workspace: {format_workspace_path(new_ws)}]\n", 0.0, 0.8, 0.2)
+            except ValueError as e:
+                cprint(f"[{e}]\n", 1.0, 0.6, 0.0)
+        else:
+            enter_self_edit_mode()
+            prev = get_previous_workspace()
+            hint = f" (use '/self back' to return to {format_workspace_path(prev)})" if prev else ""
+            cprint(f"[Self-Edit mode active: {format_workspace_path()}{hint}]\n", 0.0, 0.8, 0.2)
+        return True
 
     if verb in ("/dir", "/cd", "/pwd", "/workspace"):
         _, _, raw_arg = cmd.strip().partition(" ")
@@ -613,8 +648,14 @@ def run_agent(
 
             ws_root = get_workspace_root()
             active_file = _get_active_editor_file(ws_root)
+            self_edit_note = (
+                "Self-Edit Mode is active: you are editing the Pythonista Coding Agent's own source code. "
+                if is_self_edit_mode(ws_root)
+                else ""
+            )
             base_sys_prompt = (
                 "You are an expert Python assistant running inside the Pythonista iOS app. "
+                f"{self_edit_note}"
                 f"Current workspace root: '{ws_root}' ({format_workspace_path(ws_root)}). "
                 f"Currently open file in editor: '{active_file}'. "
                 "All file and script tools operate relative to the current workspace root and block access outside it. "

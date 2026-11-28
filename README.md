@@ -48,7 +48,8 @@ Run `main.py` directly in Pythonista to start the interactive console session.
 
 | Command | Description |
 | --- | --- |
-| `/dir [path \| --pick \| --mkdir <path>]` | Show or change the active workspace directory (aliases: `/cd`, `/pwd`, `/workspace`). `--pick` opens a native Pythonista folder picker. |
+| `/self [back]` | Enter **Self-Edit mode** (switches workspace to the agent repo itself; aliases: `/agent`, `/self-edit`). Pass `back` to return to your previous workspace. Also available in the UI workspace picker, `•••` menu, and `Cmd+Shift+E`. |
+| `/dir [path \| --pick \| --mkdir <path>]` | Show or change the active workspace directory (aliases: `/cd`, `/pwd`, `/workspace`; supports `@self`). `--pick` opens a native Pythonista folder picker. |
 | `/save [name]` | Explicitly save (and optionally name/rename) the current session. Sessions also auto-save after every turn. |
 | `/resume [last \| # \| name \| id]` | Resume a saved session and restore its provider, model, history, and workspace. With no argument, opens a native Pythonista picker (alias: `/load`). |
 | `/sessions [delete <# \| name \| id>]` | List saved sessions (most recent first) or delete a saved session. |

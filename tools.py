@@ -4,9 +4,10 @@ import io
 import traceback
 import contextlib
 
-_AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _AGENT_DIR not in sys.path:
-    sys.path.insert(0, _AGENT_DIR)
+AGENT_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+_AGENT_DIR = AGENT_DIR
+if AGENT_DIR not in sys.path:
+    sys.path.insert(0, AGENT_DIR)
 
 from skills_loader import SkillLibrary
 from images import load_image_from_path
@@ -17,9 +18,11 @@ try:
 except ImportError:
     is_pythonista = False
 
-# Anchor documents root to the parent directory of 'agent/' (i.e. Documents/)
-DOCUMENTS_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
+# Anchor documents root to the parent directory of the agent repo
+DOCUMENTS_ROOT = os.path.realpath(os.path.join(AGENT_DIR, ".."))
+PROJECTS_ROOT = os.path.expanduser("~/Documents/Projects")
 WORKSPACE_ROOT = DOCUMENTS_ROOT
+_PREVIOUS_WORKSPACE = None
 
 # Progressive-disclosure Pythonista skill library (./skills next to skills_loader.py)
 SKILL_LIB = SkillLibrary()
@@ -29,9 +32,50 @@ def get_workspace_root() -> str:
     return WORKSPACE_ROOT
 
 
-def format_workspace_path(path: str = None) -> str:
-    """Returns a friendly display string for a workspace path (relative to Documents/ when inside it)."""
+def is_self_edit_mode(path: str = None) -> bool:
+    """Returns True if `path` (or the active workspace) is the agent repository itself."""
     target = os.path.realpath(path or WORKSPACE_ROOT)
+    try:
+        return os.path.commonpath([AGENT_DIR, target]) == AGENT_DIR
+    except ValueError:
+        return False
+
+
+def get_previous_workspace() -> str:
+    """Returns the last non-self-edit workspace path if it still exists, else None."""
+    if _PREVIOUS_WORKSPACE and os.path.isdir(_PREVIOUS_WORKSPACE):
+        if not is_self_edit_mode(_PREVIOUS_WORKSPACE):
+            return _PREVIOUS_WORKSPACE
+    return None
+
+
+def enter_self_edit_mode() -> str:
+    """Switches the active workspace to the agent repository, remembering the prior workspace."""
+    global _PREVIOUS_WORKSPACE
+    if not is_self_edit_mode(WORKSPACE_ROOT):
+        _PREVIOUS_WORKSPACE = WORKSPACE_ROOT
+    return set_workspace_root(AGENT_DIR)
+
+
+def exit_self_edit_mode() -> str:
+    """Returns from self-edit mode to the previous workspace if available."""
+    global _PREVIOUS_WORKSPACE
+    prev = get_previous_workspace()
+    if not prev:
+        raise ValueError("No previous workspace to return to.")
+    _PREVIOUS_WORKSPACE = None
+    return set_workspace_root(prev)
+
+
+def format_workspace_path(path: str = None) -> str:
+    """Returns a friendly display string for a workspace path."""
+    target = os.path.realpath(path or WORKSPACE_ROOT)
+    try:
+        if os.path.commonpath([AGENT_DIR, target]) == AGENT_DIR:
+            rel = os.path.relpath(target, AGENT_DIR)
+            return "Self-Edit (Agent)" if rel == "." else f"Self-Edit (Agent)/{rel}"
+    except ValueError:
+        pass
     try:
         if os.path.commonpath([DOCUMENTS_ROOT, target]) == DOCUMENTS_ROOT:
             rel = os.path.relpath(target, DOCUMENTS_ROOT)
@@ -51,15 +95,18 @@ def format_workspace_path(path: str = None) -> str:
 def set_workspace_root(path: str) -> str:
     """
     Changes the active workspace directory.
-    Resolves relative paths against the current WORKSPACE_ROOT, or against DOCUMENTS_ROOT if prefixed with '~/Documents' or '/'.
-    Creates the directory if `mkdir` isn't used here—requires existing directory unless created first.
+    Supports '@self' / '@agent' / 'self-edit' to jump to the agent repository,
+    '~' / '~/Documents' for DOCUMENTS_ROOT, relative paths, or absolute paths.
     """
-    global WORKSPACE_ROOT
+    global WORKSPACE_ROOT, _PREVIOUS_WORKSPACE
     raw = (path or "").strip()
     if not raw:
         raise ValueError("Directory path cannot be empty.")
 
-    if raw in ("~", "~/Documents", "/"):
+    raw_lower = raw.lower()
+    if raw_lower in ("@self", "@agent", "self-edit"):
+        candidate = AGENT_DIR
+    elif raw in ("~", "~/Documents", "/"):
         candidate = DOCUMENTS_ROOT
     elif raw.startswith("~/Documents/"):
         candidate = os.path.join(DOCUMENTS_ROOT, raw[len("~/Documents/"):])
@@ -71,16 +118,23 @@ def set_workspace_root(path: str) -> str:
         # Resolve relative to current WORKSPACE_ROOT first; fallback to DOCUMENTS_ROOT if not found
         cand_ws = os.path.join(WORKSPACE_ROOT, raw)
         cand_docs = os.path.join(DOCUMENTS_ROOT, raw)
-        if os.path.isdir(cand_ws) or not os.path.isdir(cand_docs):
+        if os.path.isdir(cand_ws):
             candidate = cand_ws
-        else:
+        elif os.path.isdir(cand_docs):
             candidate = cand_docs
+        elif raw_lower in ("self", "agent"):
+            candidate = AGENT_DIR
+        else:
+            candidate = cand_ws
 
     target = os.path.realpath(candidate)
     if not os.path.exists(target):
         raise FileNotFoundError(f"Directory does not exist: '{raw}' (resolved to '{target}')")
     if not os.path.isdir(target):
         raise NotADirectoryError(f"Path is not a directory: '{raw}' (resolved to '{target}')")
+
+    if is_self_edit_mode(target) and not is_self_edit_mode(WORKSPACE_ROOT):
+        _PREVIOUS_WORKSPACE = WORKSPACE_ROOT
 
     WORKSPACE_ROOT = target
     try:
