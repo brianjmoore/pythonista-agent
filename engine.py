@@ -19,6 +19,7 @@ from sessions import save_session
 from tools import (
     SKILL_LIB,
     TOOL_DISPATCH,
+    describe_workspace,
     format_workspace_path,
     get_workspace_root,
     is_self_edit_mode,
@@ -63,9 +64,14 @@ def build_system_prompt(ws_root: str = None) -> str:
 def persist_session(session, name: str = None) -> tuple:
     """Saves the current session to disk. Returns (ok: bool, error_msg: str | None)."""
     try:
-        ws_root = get_workspace_root()
-        ws_label = format_workspace_path(ws_root)
-        save_session(session, workspace=ws_root, workspace_label=ws_label, name=name)
+        ws_meta = describe_workspace()
+        save_session(
+            session,
+            workspace=ws_meta["workspace"],
+            workspace_label=ws_meta["workspace_label"],
+            workspace_meta=ws_meta,
+            name=name,
+        )
         return True, None
     except Exception as e:
         return False, str(e)

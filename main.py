@@ -48,12 +48,14 @@ from tools import (
     DOCUMENTS_ROOT,
     SKILL_LIB,
     TOOL_DISPATCH,
+    describe_workspace,
     enter_self_edit_mode,
     exit_self_edit_mode,
     format_workspace_path,
     get_previous_workspace,
     get_workspace_root,
     is_self_edit_mode,
+    restore_session_workspace,
     set_workspace_root,
 )
 
@@ -246,9 +248,14 @@ def handle_dir_command(arg_str: str):
 def _persist_session(session: AgentSession, name: str = None, quiet: bool = True) -> bool:
     """Saves the current session to disk. Returns True on success."""
     try:
-        ws_root = get_workspace_root()
-        ws_label = format_workspace_path(ws_root)
-        save_session(session, workspace=ws_root, workspace_label=ws_label, name=name)
+        ws_meta = describe_workspace()
+        save_session(
+            session,
+            workspace=ws_meta["workspace"],
+            workspace_label=ws_meta["workspace_label"],
+            workspace_meta=ws_meta,
+            name=name,
+        )
         return True
     except Exception as e:
         if not quiet:
@@ -284,16 +291,8 @@ def _apply_resumed_session(session: AgentSession, data: dict) -> bool:
         cprint(f"[Error loading session]: {e}\n", 1.0, 0.3, 0.3)
         return False
 
-    saved_ws = data.get("workspace")
-    ws_note = ""
-    if saved_ws:
-        if os.path.isdir(saved_ws):
-            try:
-                set_workspace_root(saved_ws)
-            except Exception as e:
-                ws_note = f" (workspace unchanged: {e})"
-        else:
-            ws_note = f" (saved workspace '{data.get('workspace_label') or saved_ws}' no longer exists)"
+    _, _, ws_warn = restore_session_workspace(data)
+    ws_note = f" ({ws_warn})" if ws_warn else ""
 
     turns = session.turn_count
     turn_label = "1 turn" if turns == 1 else f"{turns} turns"
@@ -407,11 +406,15 @@ def handle_slash_command(cmd: str, session: AgentSession) -> bool:
         if arg in ("back", "exit", "off", "return"):
             try:
                 new_ws = exit_self_edit_mode()
+                if session.turn_count > 0:
+                    _persist_session(session, quiet=True)
                 cprint(f"[Returned to workspace: {format_workspace_path(new_ws)}]\n", 0.0, 0.8, 0.2)
             except ValueError as e:
                 cprint(f"[{e}]\n", 1.0, 0.6, 0.0)
         else:
             enter_self_edit_mode()
+            if session.turn_count > 0:
+                _persist_session(session, quiet=True)
             prev = get_previous_workspace()
             hint = f" (use '/self back' to return to {format_workspace_path(prev)})" if prev else ""
             cprint(f"[Self-Edit mode active: {format_workspace_path()}{hint}]\n", 0.0, 0.8, 0.2)
@@ -419,10 +422,13 @@ def handle_slash_command(cmd: str, session: AgentSession) -> bool:
 
     if verb in ("/dir", "/cd", "/pwd", "/workspace"):
         _, _, raw_arg = cmd.strip().partition(" ")
+        before_ws = get_workspace_root()
         if verb == "/pwd" and not raw_arg.strip():
             handle_dir_command("")
         else:
             handle_dir_command(raw_arg)
+        if get_workspace_root() != before_ws and session.turn_count > 0:
+            _persist_session(session, quiet=True)
         return True
 
     if verb == "/save":

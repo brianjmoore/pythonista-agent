@@ -34,6 +34,7 @@ def save_session(
     session,
     workspace: str = None,
     workspace_label: str = None,
+    workspace_meta: dict = None,
     name: str = None,
     sessions_dir: str = None,
 ) -> str:
@@ -43,7 +44,24 @@ def save_session(
         if cleaned:
             session.name = cleaned
 
-    payload = session.to_dict(workspace=workspace, workspace_label=workspace_label)
+    meta = workspace_meta if isinstance(workspace_meta, dict) else {}
+    ws_path = workspace if workspace is not None else meta.get("workspace")
+    ws_label = workspace_label if workspace_label is not None else meta.get("workspace_label")
+
+    try:
+        payload = session.to_dict(
+            workspace=ws_path,
+            workspace_label=ws_label,
+            workspace_meta=meta,
+        )
+    except TypeError:
+        # Backwards-compatible fallback for live AgentSession instances created before reload
+        payload = session.to_dict(workspace=ws_path, workspace_label=ws_label)
+        if meta:
+            payload["self_edit"] = bool(meta.get("self_edit", False))
+            for key in ("workspace_rel_agent", "workspace_rel_docs", "workspace_rel_local"):
+                if meta.get(key) is not None:
+                    payload[key] = meta[key]
     filepath = _session_path(session.session_id, sessions_dir=sessions_dir)
     tmp_path = f"{filepath}.tmp"
 
@@ -101,6 +119,10 @@ def list_sessions(sessions_dir: str = None, limit: int = None) -> list:
                 "model": data.get("model"),
                 "workspace": data.get("workspace"),
                 "workspace_label": data.get("workspace_label") or data.get("workspace") or "",
+                "self_edit": bool(
+                    data.get("self_edit")
+                    or (data.get("workspace_label") or "").startswith("Self-Edit (Agent)")
+                ),
                 "created_at": data.get("created_at") or mtime_iso,
                 "updated_at": data.get("updated_at") or mtime_iso,
                 "turn_count": turn_count,

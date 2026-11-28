@@ -385,9 +385,17 @@ class AgentSession:
         if snap.get("updated_at"):
             self.updated_at = snap["updated_at"]
 
-    def to_dict(self, workspace: str = None, workspace_label: str = None) -> dict:
+    def to_dict(
+        self,
+        workspace: str = None,
+        workspace_label: str = None,
+        workspace_meta: dict = None,
+    ) -> dict:
         """Serializes session state and metadata to a JSON-safe dictionary."""
-        return {
+        meta = workspace_meta if isinstance(workspace_meta, dict) else {}
+        ws_path = workspace if workspace is not None else meta.get("workspace")
+        ws_label = workspace_label if workspace_label is not None else meta.get("workspace_label")
+        payload = {
             "version": 1,
             "id": self.session_id,
             "name": self.name,
@@ -397,12 +405,17 @@ class AgentSession:
             "last_interaction_id": self.last_interaction_id,
             "messages": copy.deepcopy(self.messages),
             "history": copy.deepcopy(self.history),
-            "workspace": workspace,
-            "workspace_label": workspace_label,
+            "workspace": ws_path,
+            "workspace_label": ws_label,
+            "self_edit": bool(meta.get("self_edit", False)),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "turn_count": self.turn_count,
         }
+        for key in ("workspace_rel_agent", "workspace_rel_docs", "workspace_rel_local"):
+            if meta.get(key) is not None:
+                payload[key] = meta[key]
+        return payload
 
     def load_from_dict(self, data: dict):
         """Restores session state in-place from a serialized session dictionary."""

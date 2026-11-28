@@ -99,6 +99,9 @@ def main():
         spec.loader.exec_module(agent_main)
         agent_main.run_agent(initial_dir=target_dir, resume=resume_target)
     else:
+        for mod_name in ('skills_loader', 'images', 'tools', 'sessions', 'api', 'engine'):
+            if mod_name in sys.modules:
+                importlib.reload(sys.modules[mod_name])
         spec = importlib.util.spec_from_file_location(
             'pythonista_agent_ui',
             os.path.join(AGENT_DIR, 'ui_app.py'),

@@ -1,6 +1,7 @@
 import base64
 import difflib
 import html
+import importlib
 import json
 import os
 import sys
@@ -10,6 +11,11 @@ import urllib.parse
 _AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _AGENT_DIR not in sys.path:
     sys.path.insert(0, _AGENT_DIR)
+
+if __name__ == "__main__":
+    for _mod_name in ("skills_loader", "images", "tools", "sessions", "api", "engine"):
+        if _mod_name in sys.modules:
+            importlib.reload(sys.modules[_mod_name])
 
 import ui
 import console
@@ -57,6 +63,7 @@ from tools import (
     get_previous_workspace,
     get_workspace_root,
     is_self_edit_mode,
+    restore_session_workspace,
     safe_path,
     set_workspace_root,
 )
@@ -874,6 +881,7 @@ class AgentChatView(ui.View):
         self._kb_height = 0.0
         self._composer_height = 42.0
         self._pending_images = []
+        self._closed = False
 
         # Title-bar items
         self.left_button_items = [
@@ -1099,6 +1107,9 @@ class AgentChatView(ui.View):
             self.input_tv.end_editing()
 
     def will_close(self):
+        if self._closed:
+            return
+        self._closed = True
         if self._cancel_event:
             self._cancel_event.set()
         if self.session.turn_count > 0:
@@ -1106,7 +1117,10 @@ class AgentChatView(ui.View):
 
     def _close_app(self, sender):
         self.will_close()
-        if self.navigation_view:
+        container = getattr(self, "_container_view", None)
+        if container is not None:
+            container.close()
+        elif self.navigation_view:
             self.navigation_view.close()
         else:
             self.close()
@@ -1538,6 +1552,8 @@ class AgentChatView(ui.View):
                 return
             try:
                 new_ws = set_workspace_root(arg)
+                if self.session.turn_count > 0:
+                    persist_session(self.session)
                 self._ui(self._refresh_header)
                 notice(f"Workspace set to: {format_workspace_path(new_ws)}", "ok")
             except Exception as e:
@@ -1643,24 +1659,19 @@ class AgentChatView(ui.View):
             console.hud_alert(f"Load failed: {e}", "error", 1.4)
 
     def _apply_session_data(self, data: dict):
-        if self.session.turn_count > 0:
+        incoming_id = data.get("id")
+        if self.session.turn_count > 0 and incoming_id != self.session.session_id:
             persist_session(self.session)
         self._clear_pending_images()
         self.session.load_from_dict(data)
-        saved_ws = data.get("workspace")
-        ws_note = ""
-        if saved_ws and os.path.isdir(saved_ws):
-            try:
-                set_workspace_root(saved_ws)
-            except Exception:
-                pass
-        elif saved_ws:
-            ws_note = " (saved workspace missing)"
+        _, _, ws_warn = restore_session_workspace(data)
         self._refresh_header()
         turns = self.session.turn_count
         turn_lbl = "1 turn" if turns == 1 else f"{turns} turns"
+        ws_part = f" · {format_workspace_path()}"
+        warn_part = f" ({ws_warn})" if ws_warn else ""
         self._render_session_history(
-            initial_notice=f"Resumed '{self.session.display_title}' ({turn_lbl}){ws_note}"
+            initial_notice=f"Resumed '{self.session.display_title}' ({turn_lbl}{ws_part}){warn_part}"
         )
 
     def _new_chat(self, sender):
@@ -1680,6 +1691,8 @@ class AgentChatView(ui.View):
             return
         already = is_self_edit_mode() and os.path.realpath(get_workspace_root()) == AGENT_DIR
         enter_self_edit_mode()
+        if self.session.turn_count > 0:
+            persist_session(self.session)
         self._refresh_header()
         prev = get_previous_workspace()
         if already:
@@ -1696,6 +1709,8 @@ class AgentChatView(ui.View):
             return
         try:
             new_ws = exit_self_edit_mode()
+            if self.session.turn_count > 0:
+                persist_session(self.session)
             self._refresh_header()
             msg = f"Returned to workspace: {format_workspace_path(new_ws)}"
             self._eval_js(f"window.appendNotice({json.dumps(html.escape(msg))}, 'ok');")
@@ -1776,6 +1791,8 @@ class AgentChatView(ui.View):
                 new_ws = set_workspace_root("..")
             else:
                 new_ws = set_workspace_root(choice)
+            if self.session.turn_count > 0:
+                persist_session(self.session)
             self._ui(lambda: (
                 self._refresh_header(),
                 self._eval_js(
@@ -1936,6 +1953,38 @@ class AgentChatView(ui.View):
 # Entrypoint
 # ---------------------------------------------------------------------------
 
+class _AgentContainerView(ui.View):
+    """Wraps ui.NavigationView (not subclassable in Pythonista) to forward lifecycle events."""
+
+    def __init__(self, chat_view):
+        super().__init__()
+        self._chat_view = chat_view
+        self.name = "Pythonista Agent"
+        self.background_color = chat_view.background_color
+        self.nav = ui.NavigationView(chat_view)
+        self.nav.frame = self.bounds
+        self.nav.flex = "WH"
+        self.add_subview(self.nav)
+        chat_view._container_view = self
+
+    def keyboard_frame_did_change(self, frame):
+        if self._chat_view is not None:
+            self._chat_view.keyboard_frame_did_change(frame)
+
+    def get_key_commands(self):
+        if self._chat_view is not None:
+            return self._chat_view.get_key_commands()
+        return []
+
+    def key_command(self, sender):
+        if self._chat_view is not None:
+            self._chat_view.key_command(sender)
+
+    def will_close(self):
+        if self._chat_view is not None:
+            self._chat_view.will_close()
+
+
 def launch_ui(
     default_provider: str = "gemini",
     default_model: str = None,
@@ -1959,40 +2008,41 @@ def launch_ui(
 
     resume_notice = None
     if resume:
+        data = None
         if resume in ("--pick", "-p", "pick"):
             saved = list_sessions()
             if saved:
-                labels = [
-                    f"{i + 1}. {m.get('title', m.get('id'))} ({format_relative_time(m.get('updated_at'))})"
-                    for i, m in enumerate(saved[:30])
-                ]
+                labels = []
+                for i, m in enumerate(saved[:30]):
+                    ws_lbl = m.get("workspace_label") or ""
+                    ws_part = f" · {ws_lbl}" if ws_lbl else ""
+                    labels.append(
+                        f"{i + 1}. {m.get('title', m.get('id'))} ({format_relative_time(m.get('updated_at'))}{ws_part})"
+                    )
                 pick = dialogs.list_dialog("Resume Session", labels)
                 if pick:
                     idx = labels.index(pick)
                     data = load_session_file(saved[idx]["_filepath"])
-                    session.load_from_dict(data)
-                    if data.get("workspace") and os.path.isdir(data["workspace"]):
-                        set_workspace_root(data["workspace"])
-                    resume_notice = f"Resumed '{session.display_title}'"
         else:
             data = find_session(resume)
-            if data:
-                session.load_from_dict(data)
-                if data.get("workspace") and os.path.isdir(data["workspace"]):
-                    set_workspace_root(data["workspace"])
-                resume_notice = f"Resumed '{session.display_title}'"
+
+        if data:
+            session.load_from_dict(data)
+            _, _, ws_warn = restore_session_workspace(data)
+            ws_part = f" · {format_workspace_path()}"
+            warn_part = f" ({ws_warn})" if ws_warn else ""
+            resume_notice = f"Resumed '{session.display_title}'{ws_part}{warn_part}"
 
     chat_view = AgentChatView(session, initial_resume_notice=resume_notice)
-    nav = ui.NavigationView(chat_view)
-    nav.name = "Pythonista Agent"
+    container = _AgentContainerView(chat_view)
 
     if style is None:
         # Use 'panel' on iPad-sized screens (sits alongside editor), 'full_screen' on iPhone
         sw = ui.get_screen_size()[0]
         style = "panel" if sw >= 700 else "full_screen"
 
-    nav.present(style=style, hide_title_bar=True)
-    return nav
+    container.present(style=style, hide_title_bar=True)
+    return container
 
 
 if __name__ == "__main__":

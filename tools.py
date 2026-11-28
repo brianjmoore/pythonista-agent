@@ -21,8 +21,10 @@ except ImportError:
 # Anchor documents root to the parent directory of the agent repo
 DOCUMENTS_ROOT = os.path.realpath(os.path.join(AGENT_DIR, ".."))
 PROJECTS_ROOT = os.path.expanduser("~/Documents/Projects")
-WORKSPACE_ROOT = DOCUMENTS_ROOT
-_PREVIOUS_WORKSPACE = None
+_existing_ws = globals().get("WORKSPACE_ROOT")
+WORKSPACE_ROOT = _existing_ws if (_existing_ws and os.path.isdir(_existing_ws)) else DOCUMENTS_ROOT
+_existing_prev = globals().get("_PREVIOUS_WORKSPACE")
+_PREVIOUS_WORKSPACE = _existing_prev if (_existing_prev and os.path.isdir(_existing_prev)) else None
 
 # Progressive-disclosure Pythonista skill library (./skills next to skills_loader.py)
 SKILL_LIB = SkillLibrary()
@@ -142,6 +144,133 @@ def set_workspace_root(path: str) -> str:
     except OSError:
         pass
     return WORKSPACE_ROOT
+
+
+def describe_workspace(path: str = None) -> dict:
+    """Returns portable metadata describing `path` (or the active workspace) for session persistence."""
+    target = os.path.realpath(path or WORKSPACE_ROOT)
+    self_edit = is_self_edit_mode(target)
+
+    rel_agent = None
+    if self_edit:
+        try:
+            rel_agent = os.path.relpath(target, AGENT_DIR)
+        except ValueError:
+            rel_agent = None
+
+    rel_docs = None
+    try:
+        if os.path.commonpath([DOCUMENTS_ROOT, target]) == DOCUMENTS_ROOT:
+            rel_docs = os.path.relpath(target, DOCUMENTS_ROOT)
+    except ValueError:
+        pass
+
+    rel_local = None
+    local_docs = os.path.realpath(os.path.expanduser("~/Documents"))
+    try:
+        if os.path.commonpath([local_docs, target]) == local_docs:
+            rel_local = os.path.relpath(target, local_docs)
+    except ValueError:
+        pass
+
+    return {
+        "workspace": target,
+        "workspace_label": format_workspace_path(target),
+        "self_edit": self_edit,
+        "workspace_rel_agent": rel_agent,
+        "workspace_rel_docs": rel_docs,
+        "workspace_rel_local": rel_local,
+    }
+
+
+def _resolve_workspace_candidate_from_label(label: str) -> str:
+    """Best-effort path resolution from a formatted workspace_label string."""
+    lbl = (label or "").strip()
+    if not lbl:
+        return None
+    if lbl == "Self-Edit (Agent)":
+        return AGENT_DIR
+    if lbl.startswith("Self-Edit (Agent)/"):
+        rel = lbl[len("Self-Edit (Agent)/"):]
+        return os.path.join(AGENT_DIR, rel)
+    if lbl == "~/Documents":
+        return DOCUMENTS_ROOT
+    if lbl.startswith("~/Documents/"):
+        rel = lbl[len("~/Documents/"):]
+        return os.path.join(DOCUMENTS_ROOT, rel)
+    local_docs = os.path.realpath(os.path.expanduser("~/Documents"))
+    if lbl == "~/Documents (Local)":
+        return local_docs
+    if lbl.startswith("~/Documents (Local)/"):
+        rel = lbl[len("~/Documents (Local)/"):]
+        return os.path.join(local_docs, rel)
+    return None
+
+
+def restore_session_workspace(data: dict) -> tuple:
+    """
+    Restores the workspace directory recorded in a saved session dict.
+    Handles self-edit mode, absolute paths, and portable relative paths (in case
+    iOS AppGroup / File Provider container UUIDs change).
+    Returns (restored: bool, workspace_path: str, warning_note: str).
+    """
+    if not isinstance(data, dict):
+        return False, get_workspace_root(), ""
+
+    saved_ws = (data.get("workspace") or "").strip()
+    saved_label = (data.get("workspace_label") or "").strip()
+    is_saved_self = bool(data.get("self_edit")) or saved_label.startswith("Self-Edit (Agent)")
+    rel_agent = data.get("workspace_rel_agent")
+    rel_docs = data.get("workspace_rel_docs")
+    rel_local = data.get("workspace_rel_local")
+
+    candidates = []
+    if is_saved_self:
+        if rel_agent and rel_agent != ".":
+            candidates.append(os.path.join(AGENT_DIR, rel_agent))
+        candidates.append(AGENT_DIR)
+
+    if saved_ws:
+        candidates.append(os.path.expanduser(saved_ws))
+
+    if rel_docs:
+        candidates.append(
+            DOCUMENTS_ROOT if rel_docs == "." else os.path.join(DOCUMENTS_ROOT, rel_docs)
+        )
+
+    if rel_local:
+        local_docs = os.path.realpath(os.path.expanduser("~/Documents"))
+        candidates.append(
+            local_docs if rel_local == "." else os.path.join(local_docs, rel_local)
+        )
+
+    label_cand = _resolve_workspace_candidate_from_label(saved_label)
+    if label_cand:
+        candidates.append(label_cand)
+
+    if not candidates:
+        return False, get_workspace_root(), ""
+
+    seen = set()
+    for cand in candidates:
+        if not cand:
+            continue
+        norm = os.path.realpath(cand)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if os.path.isdir(norm):
+            try:
+                if norm == AGENT_DIR:
+                    new_ws = enter_self_edit_mode()
+                else:
+                    new_ws = set_workspace_root(norm)
+                return True, new_ws, ""
+            except Exception as e:
+                return False, get_workspace_root(), f"workspace unchanged: {e}"
+
+    missing_desc = saved_label or saved_ws
+    return False, get_workspace_root(), f"saved workspace '{missing_desc}' no longer exists"
 
 
 def safe_path(filepath: str) -> str:
