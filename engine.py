@@ -49,15 +49,13 @@ def build_system_prompt(ws_root: str = None) -> str:
         if is_self_edit_mode(ws_root)
         else ""
     )
-    base_sys_prompt = (
-        "You are an expert Python assistant running inside the Pythonista iOS app. "
-        f"{self_edit_note}"
-        f"Current workspace root: '{ws_root}' ({format_workspace_path(ws_root)}). "
-        f"Currently open file in editor: '{active_file}'. "
-        "All file and script tools operate relative to the current workspace root and block access outside it. "
-        "Prefer `patch_local_file` for small edits to existing files, `run_python_script` to run workspace files, and `run_python_code` to run arbitrary temporary Python snippets. "
-        "Because you can execute code via `run_python_code` directly inside the live Pythonista interpreter, the skills' advice to verify APIs with `dir()` and `help()` is meant literally—run a quick inspection snippet whenever unsure."
-    )
+    with open(os.path.join(_AGENT_DIR, "system_prompt.txt"), encoding="utf-8") as f:
+        base_sys_prompt = f.read().rstrip("\n").format(
+            self_edit_note=self_edit_note,
+            ws_root=ws_root,
+            workspace_label=format_workspace_path(ws_root),
+            active_file=active_file,
+        )
     return base_sys_prompt + "\n\n" + SKILL_LIB.system_prompt()
 
 
