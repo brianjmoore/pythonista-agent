@@ -44,7 +44,7 @@ from api import (
     get_api_key,
     set_api_key,
 )
-from engine import TurnCallbacks, persist_session, run_turn
+from engine import DEFAULT_CHECKPOINT_STEPS, TurnCallbacks, persist_session, run_turn
 from images import load_image_from_path, prepare_pil_image
 from sessions import (
     delete_session,
@@ -878,6 +878,7 @@ class AgentChatView(ui.View):
         self._js_queue = []
         self._working = False
         self._cancel_event = None
+        self._checkpoint_steps = DEFAULT_CHECKPOINT_STEPS
         self._kb_height = 0.0
         self._composer_height = 42.0
         self._pending_images = []
@@ -1461,6 +1462,36 @@ class AgentChatView(ui.View):
                     )
                 )
 
+            def on_pause(self, reason: str, detail: str, step_count: int, next_chunk: int) -> str:
+                title = "Possible Loop Detected" if reason.startswith("loop_") else "Agent Checkpoint"
+                cont_label = f"Continue (+{next_chunk})" if view._checkpoint_steps else "Continue"
+                try:
+                    choice = console.alert(
+                        title,
+                        detail,
+                        cont_label,
+                        "Wrap Up",
+                        "Stop",
+                        hide_cancel_button=True,
+                    )
+                except KeyboardInterrupt:
+                    return "stop"
+                except Exception:
+                    return "wrap_up"
+                if choice == 1:
+                    msg = (
+                        f"Continuing (+{next_chunk} steps)..."
+                        if view._checkpoint_steps
+                        else "Continuing..."
+                    )
+                    view._ui(lambda m=msg: view._eval_js(
+                        f"window.appendNotice({json.dumps(html.escape(m))}, '');"
+                    ))
+                    return "continue"
+                if choice == 2:
+                    return "wrap_up"
+                return "stop"
+
             def on_warning(self, message: str):
                 view._ui(lambda m=message: view._eval_js(
                     f"window.appendNotice({json.dumps(html.escape(m))}, 'warn');"
@@ -1503,7 +1534,14 @@ class AgentChatView(ui.View):
                         self._set_working(False),
                     ))
                     return
-            run_turn(self.session, user_input, callbacks=_UICallbacks(), cancel_event=cancel_ev, images=imgs)
+            run_turn(
+                self.session,
+                user_input,
+                callbacks=_UICallbacks(),
+                cancel_event=cancel_ev,
+                checkpoint_steps=self._checkpoint_steps,
+                images=imgs,
+            )
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1528,12 +1566,42 @@ class AgentChatView(ui.View):
                 "- `/resume [last|#|name]` — resume a saved session\n"
                 "- `/provider <gemini|anthropic|openai> [model]` — switch provider\n"
                 "- `/model <model_name|auto>` — set model\n"
+                "- `/steps [N|off]` — set checkpoint interval (default 25, or `off`)\n"
                 "- `/key <provider> [key]` — save API key to keychain\n"
                 "- `/clear` — start a fresh conversation"
             )
             self._ui(lambda: self._eval_js(
                 f"window.appendAssistant({json.dumps(render_markdown_html(help_md))});"
             ))
+            return
+
+        if verb in ("/steps", "/checkpoint"):
+            if len(parts) < 2:
+                cur = (
+                    f"every {self._checkpoint_steps} steps"
+                    if self._checkpoint_steps
+                    else "off (loop detection & Stop button only)"
+                )
+                notice(f"Tool checkpoint: {cur}. Use `/steps <N>` or `/steps off`.")
+                return
+            arg = parts[1].strip().lower()
+            if arg in ("off", "none", "0", "unlimited", "inf"):
+                self._checkpoint_steps = None
+                notice("Tool checkpoint disabled (loop detection & Stop button remain active).", "ok")
+                return
+            if arg in ("default", "reset"):
+                self._checkpoint_steps = DEFAULT_CHECKPOINT_STEPS
+                notice(f"Tool checkpoint reset to every {self._checkpoint_steps} steps.", "ok")
+                return
+            try:
+                val = int(arg)
+                if val < 1:
+                    raise ValueError
+            except ValueError:
+                notice("Usage: /steps <positive_number|off|default>", "warn")
+                return
+            self._checkpoint_steps = val
+            notice(f"Tool checkpoint set to every {val} steps.", "ok")
             return
 
         if verb in ("/self", "/agent", "/self-edit"):

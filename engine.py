@@ -77,6 +77,11 @@ def persist_session(session, name: str = None) -> tuple:
         return False, str(e)
 
 
+DEFAULT_CHECKPOINT_STEPS = 25
+DUPLICATE_CALL_THRESHOLD = 3
+CONSECUTIVE_ERROR_THRESHOLD = 4
+
+
 class TurnCallbacks:
     """Optional callback hooks for driving a UI or CLI from `run_turn`."""
 
@@ -91,6 +96,19 @@ class TurnCallbacks:
 
     def on_tool_end(self, call_id: str, name: str, args: dict, result, is_error: bool, duration: float):
         pass
+
+    def on_pause(self, reason: str, detail: str, step_count: int, next_chunk: int) -> str:
+        """
+        Called when the turn hits a soft checkpoint or detects a likely loop while
+        the model still has pending tool calls.
+
+        `reason` is one of: 'checkpoint', 'loop_duplicate', 'loop_errors'.
+        Must return one of:
+          - 'continue': continue running for another `next_chunk` steps
+          - 'wrap_up':  tell the model to stop calling tools and summarize progress
+          - 'stop':     cancel the turn and restore pre-turn snapshot
+        """
+        return "wrap_up"
 
     def on_warning(self, message: str):
         pass
@@ -109,22 +127,65 @@ def _is_cancelled(cancel_event: threading.Event) -> bool:
     return bool(cancel_event is not None and cancel_event.is_set())
 
 
+def _tool_call_signature(name: str, args: dict) -> str:
+    try:
+        return f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
+    except Exception:
+        return f"{name}:{repr(args)}"
+
+
+def _parse_tool_calls(tool_calls: list, step_idx: int) -> list:
+    """Normalizes provider tool_calls into a list of (call_id, name, args_dict)."""
+    parsed = []
+    for tc_idx, tc in enumerate(tool_calls):
+        call_id = tc.get("id") or f"tool_{step_idx}_{tc_idx}_{int(time.time() * 1000)}"
+        fname = tc.get("name") or "unknown"
+        fargs = tc.get("arguments") or {}
+        if isinstance(fargs, str):
+            try:
+                fargs = json.loads(fargs)
+            except json.JSONDecodeError:
+                fargs = {"_raw": fargs}
+        if not isinstance(fargs, dict):
+            fargs = {"_raw": fargs}
+        parsed.append((call_id, fname, fargs))
+    return parsed
+
+
 def run_turn(
     session,
     user_input: str,
     callbacks: TurnCallbacks = None,
     cancel_event: threading.Event = None,
-    max_tool_steps: int = 20,
+    checkpoint_steps: int = DEFAULT_CHECKPOINT_STEPS,
+    max_tool_steps: int = None,
     images: list = None,
 ) -> bool:
     """
-    Executes one complete agent turn (user message + up to `max_tool_steps` tool rounds).
+    Executes one complete agent turn with soft checkpoints, stuck-loop detection,
+    and graceful wrap-up so responses are never dropped and tool calls are never
+    left dangling in session history.
+
+    - `checkpoint_steps`: pause and ask `callbacks.on_pause(...)` every N tool rounds
+      (set to 0 or None to disable step checkpoints and rely only on loop detection
+      and `cancel_event`).
+    - `max_tool_steps`: deprecated alias for `checkpoint_steps` if explicitly passed.
+
     Safe to run on a background thread. Restores session snapshot on error or cancellation.
     Returns True if the turn completed normally, False otherwise.
     """
     cb = callbacks or TurnCallbacks()
     turn_snapshot = session.snapshot()
     ok = False
+
+    if max_tool_steps is not None and checkpoint_steps == DEFAULT_CHECKPOINT_STEPS:
+        checkpoint_steps = max_tool_steps
+
+    chunk_size = checkpoint_steps if (checkpoint_steps and checkpoint_steps > 0) else None
+    next_checkpoint = chunk_size
+    step_count = 0
+    call_counts = {}
+    consecutive_error_rounds = 0
 
     try:
         sys_prompt = build_system_prompt()
@@ -137,7 +198,7 @@ def run_turn(
 
         response = session.send_user_message(user_input, sys_prompt, images=images)
 
-        for step_idx in range(max_tool_steps):
+        while True:
             if _is_cancelled(cancel_event):
                 session.restore(turn_snapshot)
                 cb.on_cancelled()
@@ -156,23 +217,88 @@ def run_turn(
             if not tool_calls:
                 break
 
+            parsed_calls = _parse_tool_calls(tool_calls, step_count)
+
+            # Check stuck-loop and soft-checkpoint conditions BEFORE executing pending tools
+            pause_reason = None
+            pause_detail = ""
+
+            dup_name = None
+            for _, fname, fargs in parsed_calls:
+                sig = _tool_call_signature(fname, fargs)
+                if call_counts.get(sig, 0) + 1 >= DUPLICATE_CALL_THRESHOLD:
+                    dup_name = fname
+                    break
+
+            if dup_name:
+                pause_reason = "loop_duplicate"
+                pause_detail = (
+                    f"Possible loop: `{dup_name}` called with identical arguments "
+                    f"{DUPLICATE_CALL_THRESHOLD} times."
+                )
+            elif consecutive_error_rounds >= CONSECUTIVE_ERROR_THRESHOLD:
+                pause_reason = "loop_errors"
+                pause_detail = (
+                    f"Possible loop: {consecutive_error_rounds} consecutive tool rounds failed."
+                )
+            elif next_checkpoint is not None and step_count >= next_checkpoint:
+                pause_reason = "checkpoint"
+                pause_detail = f"Completed {step_count} tool rounds and the model wants to continue."
+
+            if pause_reason:
+                next_chunk = chunk_size or DEFAULT_CHECKPOINT_STEPS
+                cb.on_status(f"Paused ({step_count} steps)...")
+                action = (cb.on_pause(pause_reason, pause_detail, step_count, next_chunk) or "wrap_up").strip().lower()
+
+                if _is_cancelled(cancel_event) or action == "stop":
+                    session.restore(turn_snapshot)
+                    cb.on_cancelled()
+                    return False
+
+                if action == "continue":
+                    call_counts.clear()
+                    consecutive_error_rounds = 0
+                    if next_checkpoint is not None:
+                        next_checkpoint = step_count + next_chunk
+                else:
+                    # Graceful wrap-up: reply to pending tool calls so session history stays valid
+                    wrap_results = [
+                        {
+                            "call_id": cid,
+                            "name": fname,
+                            "is_error": True,
+                            "result": {
+                                "status": "stopped",
+                                "message": (
+                                    f"Execution paused ({pause_detail}). "
+                                    "Do not call any more tools. Briefly summarize what you "
+                                    "accomplished so far and what remains."
+                                ),
+                            },
+                        }
+                        for cid, fname, _ in parsed_calls
+                    ]
+                    cb.on_status("Wrapping up...")
+                    final_resp = session.send_tool_results(wrap_results, sys_prompt, allow_tools=False)
+                    final_text = (final_resp.get("text") or "").strip()
+                    if final_text:
+                        cb.on_assistant_text(final_text)
+                    else:
+                        cb.on_warning(f"Paused after {step_count} tool rounds ({pause_detail}).")
+                    break
+
+            step_count += 1
             tool_results = []
-            for tc_idx, tc in enumerate(tool_calls):
+            for call_id, fname, fargs in parsed_calls:
                 if _is_cancelled(cancel_event):
                     session.restore(turn_snapshot)
                     cb.on_cancelled()
                     return False
 
-                call_id = tc.get("id") or f"tool_{step_idx}_{tc_idx}_{int(time.time() * 1000)}"
-                fname = tc.get("name") or "unknown"
-                fargs = tc.get("arguments") or {}
-                if isinstance(fargs, str):
-                    try:
-                        fargs = json.loads(fargs)
-                    except json.JSONDecodeError:
-                        fargs = {"_raw": fargs}
+                sig = _tool_call_signature(fname, fargs)
+                call_counts[sig] = call_counts.get(sig, 0) + 1
 
-                cb.on_status(f"Step {step_idx + 1}/{max_tool_steps}: {fname}...")
+                cb.on_status(f"Step {step_count}: {fname}...")
                 cb.on_tool_start(call_id, fname, fargs)
 
                 t0 = time.monotonic()
@@ -203,15 +329,18 @@ def run_turn(
                     "result": result,
                 })
 
+            if tool_results and all(r["is_error"] for r in tool_results):
+                consecutive_error_rounds += 1
+            else:
+                consecutive_error_rounds = 0
+
             if _is_cancelled(cancel_event):
                 session.restore(turn_snapshot)
                 cb.on_cancelled()
                 return False
 
-            cb.on_status(f"Thinking (step {step_idx + 2})...")
+            cb.on_status(f"Thinking (step {step_count + 1})...")
             response = session.send_tool_results(tool_results, sys_prompt)
-        else:
-            cb.on_warning("Reached maximum tool call depth for a single turn.")
 
         if session.turn_count > 0:
             saved_ok, save_err = persist_session(session)

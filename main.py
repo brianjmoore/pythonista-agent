@@ -21,10 +21,12 @@ import skills_loader as _skills_mod
 import tools as _tools_mod
 import api as _api_mod
 import sessions as _sessions_mod
+import engine as _engine_mod
 importlib.reload(_skills_mod)
 importlib.reload(_tools_mod)
 importlib.reload(_api_mod)
 importlib.reload(_sessions_mod)
+importlib.reload(_engine_mod)
 
 from api import (
     AgentSession,
@@ -34,6 +36,7 @@ from api import (
     get_api_key,
     set_api_key,
 )
+from engine import DEFAULT_CHECKPOINT_STEPS, TurnCallbacks, run_turn
 from sessions import (
     delete_session,
     find_session,
@@ -60,6 +63,9 @@ from tools import (
 )
 
 
+_checkpoint_steps = DEFAULT_CHECKPOINT_STEPS
+
+
 def print_help(session: AgentSession):
     print("Commands:")
     print("  /self [back]                                - Switch to Self-Edit mode (agent repo) or return")
@@ -70,6 +76,7 @@ def print_help(session: AgentSession):
     print("  /provider <gemini|anthropic|openai> [model] - Switch AI provider (starts fresh session)")
     print("  /model <model_name|auto>                    - Set specific model or 'auto' fallback")
     print("  /models [live|gemini|anthropic|openai]      - List default or live API models")
+    print("  /steps [N|off]                              - Set tool checkpoint interval (default 25, or 'off')")
     print("  /key <gemini|anthropic|openai> [api_key]    - Save API key to keychain")
     print("  /clear                                      - Start a fresh conversation")
     print("  /help                                       - Show this help message")
@@ -461,6 +468,36 @@ def handle_slash_command(cmd: str, session: AgentSession) -> bool:
         print_models(session, parts[1] if len(parts) >= 2 else None)
         return True
 
+    if verb in ("/steps", "/checkpoint"):
+        global _checkpoint_steps
+        if len(parts) < 2:
+            cur = (
+                f"every {_checkpoint_steps} steps"
+                if _checkpoint_steps
+                else "off (loop detection only)"
+            )
+            cprint(f"[Tool checkpoint: {cur}. Usage: /steps <N|off|default>]\n", 0.4, 0.8, 1.0)
+            return True
+        arg = parts[1].strip().lower()
+        if arg in ("off", "none", "0", "unlimited", "inf"):
+            _checkpoint_steps = None
+            cprint("[Tool checkpoint disabled (loop detection remains active)]\n", 0.0, 0.8, 0.2)
+            return True
+        if arg in ("default", "reset"):
+            _checkpoint_steps = DEFAULT_CHECKPOINT_STEPS
+            cprint(f"[Tool checkpoint reset to every {_checkpoint_steps} steps]\n", 0.0, 0.8, 0.2)
+            return True
+        try:
+            val = int(arg)
+            if val < 1:
+                raise ValueError
+        except ValueError:
+            cprint("Usage: /steps <positive_number|off|default>\n", 1.0, 0.6, 0.0)
+            return True
+        _checkpoint_steps = val
+        cprint(f"[Tool checkpoint set to every {val} steps]\n", 0.0, 0.8, 0.2)
+        return True
+
     if verb == "/provider":
         if len(parts) < 2:
             cprint(
@@ -577,13 +614,44 @@ def _parse_cli_startup(argv: list) -> tuple:
     return initial_dir, resume_target
 
 
+class _CLICallbacks(TurnCallbacks):
+    """Console callbacks for `engine.run_turn` in CLI mode."""
+
+    def on_assistant_text(self, text: str):
+        cprint(f"\nAgent: {text}\n", 0.0, 0.8, 0.2)
+
+    def on_tool_start(self, call_id: str, name: str, args: dict):
+        cprint(f"  -> [Tool: {name}({json.dumps(args)})]", 0.5, 0.5, 0.5)
+
+    def on_pause(self, reason: str, detail: str, step_count: int, next_chunk: int) -> str:
+        cprint(f"\n[Paused]: {detail}", 1.0, 0.6, 0.0)
+        cont_hint = f"[c]ontinue (+{next_chunk})" if _checkpoint_steps else "[c]ontinue"
+        try:
+            choice = input(f"Action — {cont_hint}, [w]rap up, or [s]top (default w): ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            return "stop"
+        if choice in ("c", "continue", "y", "yes"):
+            return "continue"
+        if choice in ("s", "stop", "cancel", "q"):
+            return "stop"
+        return "wrap_up"
+
+    def on_warning(self, message: str):
+        cprint(f"\n[Warning]: {message}\n", 1.0, 0.6, 0.0)
+
+    def on_error(self, message: str):
+        cprint(f"\n[{message}]\n", 1.0, 0.3, 0.3)
+
+    def on_cancelled(self):
+        cprint("\n[Stopped — turn cancelled.]\n", 1.0, 0.6, 0.0)
+
+
 def run_agent(
     default_provider: str = "gemini",
     default_model: str = None,
     initial_dir: str = None,
     resume: str = None,
 ):
-    MAX_TOOL_STEPS = 20
     session = AgentSession(provider=default_provider, model=default_model)
 
     if initial_dir is None and resume is None:
@@ -623,7 +691,6 @@ def run_agent(
             )
 
     while True:
-        turn_snapshot = session.snapshot()
         try:
             ws_root = get_workspace_root()
             ws_label = format_workspace_path(ws_root)
@@ -652,81 +719,12 @@ def run_agent(
             if not ensure_provider_key(session.provider):
                 continue
 
-            ws_root = get_workspace_root()
-            active_file = _get_active_editor_file(ws_root)
-            self_edit_note = (
-                "Self-Edit Mode is active: you are editing the Pythonista Coding Agent's own source code. "
-                if is_self_edit_mode(ws_root)
-                else ""
+            run_turn(
+                session,
+                user_input,
+                callbacks=_CLICallbacks(),
+                checkpoint_steps=_checkpoint_steps,
             )
-            base_sys_prompt = (
-                "You are an expert Python assistant running inside the Pythonista iOS app. "
-                f"{self_edit_note}"
-                f"Current workspace root: '{ws_root}' ({format_workspace_path(ws_root)}). "
-                f"Currently open file in editor: '{active_file}'. "
-                "All file and script tools operate relative to the current workspace root and block access outside it. "
-                "Prefer `patch_local_file` for small edits to existing files, `run_python_script` to run workspace files, and `run_python_code` to run arbitrary temporary Python snippets. "
-                "Because you can execute code via `run_python_code` directly inside the live Pythonista interpreter, the skills' advice to verify APIs with `dir()` and `help()` is meant literally—run a quick inspection snippet whenever unsure."
-            )
-            sys_prompt = base_sys_prompt + "\n\n" + SKILL_LIB.system_prompt()
-
-            response = session.send_user_message(user_input, sys_prompt)
-
-            for step_idx in range(MAX_TOOL_STEPS):
-                text = (response.get("text") or "").strip()
-                tool_calls = response.get("tool_calls") or []
-
-                if not text and not tool_calls:
-                    cprint("\n[Warning]: Model returned an empty response.\n", 1.0, 0.6, 0.0)
-                    break
-
-                if text:
-                    cprint(f"\nAgent: {text}\n", 0.0, 0.8, 0.2)
-
-                if not tool_calls:
-                    break
-
-                tool_results = []
-                for tc in tool_calls:
-                    call_id = tc.get("id")
-                    fname = tc.get("name")
-                    fargs = tc.get("arguments") or {}
-                    if isinstance(fargs, str):
-                        fargs = json.loads(fargs)
-
-                    cprint(f"  -> [Tool: {fname}({json.dumps(fargs)})]", 0.5, 0.5, 0.5)
-
-                    is_err = False
-                    try:
-                        if fname in SKILL_LIB.tool_names:
-                            result = SKILL_LIB.handle_tool(fname, fargs)
-                            if isinstance(result, str) and result.startswith("Error:"):
-                                is_err = True
-                        elif fname not in TOOL_DISPATCH:
-                            result = {"status": "error", "message": f"Unknown tool: {fname}"}
-                            is_err = True
-                        else:
-                            result = TOOL_DISPATCH[fname](**fargs)
-                            if isinstance(result, dict) and result.get("status") == "error":
-                                is_err = True
-                    except Exception as tool_err:
-                        result = {"status": "error", "message": str(tool_err)}
-                        is_err = True
-
-                    tool_results.append({
-                        "call_id": call_id,
-                        "name": fname,
-                        "is_error": is_err,
-                        "result": result,
-                    })
-
-                response = session.send_tool_results(tool_results, sys_prompt)
-            else:
-                cprint("\n[Stopped: Reached maximum tool call depth for a single turn.]\n", 1.0, 0.5, 0.0)
-
-            # Auto-save after each completed turn so iOS backgrounding never loses progress
-            if session.turn_count > 0:
-                _persist_session(session, quiet=True)
 
         except KeyboardInterrupt:
             if session.turn_count > 0:
@@ -737,12 +735,8 @@ def run_agent(
                 )
             print("\nGoodbye!")
             break
-        except requests.exceptions.RequestException as e:
-            cprint(f"\n[Network Error]: {e}\n", 1.0, 0.3, 0.3)
-            session.restore(turn_snapshot)
         except Exception as e:
             cprint(f"\n[Error]: {e}\n", 1.0, 0.3, 0.3)
-            session.restore(turn_snapshot)
 
 
 if __name__ == "__main__":

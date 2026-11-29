@@ -499,11 +499,12 @@ class AgentSession:
             self._record_history("assistant", resp["text"])
         return resp
 
-    def send_tool_results(self, tool_results: list, sys_prompt: str) -> dict:
+    def send_tool_results(self, tool_results: list, sys_prompt: str, allow_tools: bool = True) -> dict:
         """
         Sends tool execution results back to the model and returns normalized
         {'text': str, 'tool_calls': list}.
         Each item in tool_results has: {'call_id', 'name', 'is_error', 'result'}
+        When `allow_tools` is False, asks the provider to respond without calling more tools.
         """
         def _split_image_result(result):
             if isinstance(result, dict) and isinstance(result.get("_image"), dict):
@@ -537,7 +538,7 @@ class AgentSession:
                         "result": payload_res,
                     }
                 )
-            resp = self._send_gemini(func_results_input, sys_prompt)
+            resp = self._send_gemini(func_results_input, sys_prompt, allow_tools=allow_tools)
 
         elif self.provider == "anthropic":
             blocks = []
@@ -566,7 +567,7 @@ class AgentSession:
                     }
                 )
             self.messages.append({"role": "user", "content": blocks})
-            resp = self._call_anthropic(sys_prompt)
+            resp = self._call_anthropic(sys_prompt, allow_tools=allow_tools)
 
         elif self.provider == "openai":
             func_outputs = []
@@ -587,7 +588,7 @@ class AgentSession:
                         "output": output,
                     }
                 )
-            resp = self._send_openai(func_outputs, sys_prompt)
+            resp = self._send_openai(func_outputs, sys_prompt, allow_tools=allow_tools)
 
         else:
             raise ValueError(f"Unsupported provider: {self.provider}")
@@ -596,7 +597,7 @@ class AgentSession:
             self._record_history("assistant", resp["text"])
         return resp
 
-    def _send_gemini(self, current_input, sys_prompt: str) -> dict:
+    def _send_gemini(self, current_input, sys_prompt: str, allow_tools: bool = True) -> dict:
         payload = {
             "input": current_input,
             "tools": get_tools_for_provider("gemini"),
@@ -636,7 +637,7 @@ class AgentSession:
 
         return {"text": "\n\n".join(texts), "tool_calls": tool_calls}
 
-    def _call_anthropic(self, sys_prompt: str) -> dict:
+    def _call_anthropic(self, sys_prompt: str, allow_tools: bool = True) -> dict:
         api_key = get_api_key("anthropic")
         headers = {
             "Content-Type": "application/json",
@@ -646,13 +647,16 @@ class AgentSession:
         tools = get_tools_for_provider("anthropic")
 
         def build_payload(model_name: str) -> dict:
-            return {
+            payload = {
                 "model": model_name,
                 "max_tokens": 8192,
                 "system": sys_prompt,
                 "tools": tools,
                 "messages": self.messages,
             }
+            if not allow_tools:
+                payload["tool_choice"] = {"type": "none"}
+            return payload
 
         data = _post_with_retries(
             url=ANTHROPIC_MESSAGES_URL,
@@ -686,7 +690,7 @@ class AgentSession:
 
         return {"text": "\n\n".join(texts), "tool_calls": tool_calls}
 
-    def _send_openai(self, current_input, sys_prompt: str) -> dict:
+    def _send_openai(self, current_input, sys_prompt: str, allow_tools: bool = True) -> dict:
         api_key = get_api_key("openai")
         headers = {
             "Content-Type": "application/json",
@@ -701,6 +705,8 @@ class AgentSession:
                 "input": current_input,
                 "tools": tools,
             }
+            if not allow_tools:
+                payload["tool_choice"] = "none"
             if self.last_interaction_id:
                 payload["previous_response_id"] = self.last_interaction_id
             return payload
