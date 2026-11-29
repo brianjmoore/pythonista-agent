@@ -31,6 +31,7 @@ importlib.reload(_engine_mod)
 from api import (
     AgentSession,
     MODEL_CATALOG,
+    KEY_SERVICES,
     PROVIDER_LABELS,
     PROVIDER_MODELS,
     cprint,
@@ -83,7 +84,7 @@ def print_help(session: AgentSession):
     print(f"  /models [use|family|provider|live|{provs}] - List organized catalog or live API models")
     print(f"  /provider <{provs}> [model] - Switch AI provider (starts fresh session)")
     print("  /steps [N|off]                              - Set tool checkpoint interval (default 25, or 'off')")
-    print(f"  /key <{provs}> [api_key]    - Save API key to keychain")
+    print(f"  /key <{'|'.join(KEY_SERVICES)}> [api_key]    - Save API key to keychain")
     print("  /clear                                      - Start a fresh conversation")
     print("  /help                                       - Show this help message")
     print("  quit / exit                                 - Save & exit agent")
@@ -607,12 +608,12 @@ def handle_slash_command(cmd: str, session: AgentSession) -> bool:
 
     if verb == "/key":
         if len(parts) < 2:
-            cprint(f"Usage: /key <{'|'.join(PROVIDER_MODELS)}> [api_key]\n", 1.0, 0.6, 0.0)
+            cprint(f"Usage: /key <{'|'.join(KEY_SERVICES)}> [api_key]\n", 1.0, 0.6, 0.0)
             return True
         target_provider = normalize_provider(parts[1])
-        if target_provider not in PROVIDER_MODELS:
+        if target_provider not in KEY_SERVICES:
             cprint(
-                f"Unknown provider '{parts[1]}'. Choose from: {', '.join(PROVIDER_MODELS)}\n",
+                f"Unknown provider '{parts[1]}'. Choose from: {', '.join(KEY_SERVICES)}\n",
                 1.0, 0.3, 0.3,
             )
             return True

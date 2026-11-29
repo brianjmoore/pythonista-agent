@@ -359,6 +359,9 @@ ENV_KEY_NAMES = {
 }
 
 
+KEY_SERVICES = (*PROVIDER_MODELS, "tavily")
+
+
 def normalize_provider(provider: str) -> str:
     """Normalizes a provider name and resolves aliases (e.g. 'zen' -> 'opencode')."""
     p = (provider or "").strip().lower()
@@ -456,8 +459,8 @@ def get_api_key(provider: str, required: bool = True) -> str:
 def set_api_key(provider: str, api_key: str):
     """Stores the API key for a provider in Pythonista's keychain."""
     provider = normalize_provider(provider)
-    if provider not in PROVIDER_MODELS:
-        raise ValueError(f"Unknown provider '{provider}'. Choose from: {', '.join(PROVIDER_MODELS)}")
+    if provider not in KEY_SERVICES:
+        raise ValueError(f"Unknown provider '{provider}'. Choose from: {', '.join(KEY_SERVICES)}")
     keychain.set_password(provider, "api_key", api_key.strip())
 
 

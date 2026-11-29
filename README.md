@@ -42,6 +42,10 @@ Start the agent and save a key for any provider using `/key`:
 
 In Pythonista, omitting the key argument opens a secure `console.password_alert` prompt and stores the key in Pythonista's `keychain` under `(provider, "api_key")`. You can also pass it inline (`/key openai sk-...`) or set environment variables (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`). (`zen` aliases `opencode`; `or` aliases `openrouter`.)
 
+### Optional: Tavily web search
+
+Use `/key tavily` to enter a Tavily API key in the secure prompt, or set `TAVILY_API_KEY`. This enables `web_search(query)` with any tool-capable model. Each query is sent to Tavily and uses your Tavily quota; the model receives up to five source URLs, titles, and snippets, not full pages. Try: “Search the web for the latest Python release and cite the official announcement.”
+
 ## Running the Agent
 
 Run `main.py` directly in Pythonista to start the interactive console session.
@@ -58,7 +62,7 @@ Run `main.py` directly in Pythonista to start the interactive console session.
 | `/model [# \| provider:model \| model]` | Pick a `(provider, model)` directly from a flat list (opens interactive picker if no argument). |
 | `/models [use \| family \| provider \| live \| <provider>]` | List the organized model catalog by typical use, family, or provider, or query live API models. |
 | `/provider <gemini\|anthropic\|openai\|opencode\|openrouter> [model]` | Switch AI provider (starts a fresh session; `zen` aliases `opencode`, `or` aliases `openrouter`). |
-| `/key <gemini\|anthropic\|openai\|opencode\|openrouter> [api_key]` | Save an API key to Pythonista's keychain. |
+| `/key <gemini\|anthropic\|openai\|opencode\|openrouter\|tavily> [api_key]` | Save an API key to Pythonista's keychain. |
 | `/clear` | Save the current session (if non-empty) and start a fresh conversation. |
 | `/help` | Show available commands and active provider/workspace. |
 | `quit` / `exit` | Save and exit the agent. |

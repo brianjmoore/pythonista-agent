@@ -28,6 +28,8 @@ It is NOT a desktop Python. Read this file fully, then load only the sub-skill(s
 
 ## Files and paths
 
+- **Specify the encoding for text files, even in one-off inspection snippets.** Pythonista’s default can be ASCII. For UTF-8 files use `path.read_text(encoding="utf-8")`, `path.write_text(text, encoding="utf-8")`, or `open(path, encoding="utf-8")`. If a file uses another encoding, specify that encoding instead; don’t use `errors="ignore"` to hide a mismatch.
+
 - A script's working directory is the folder containing the script, so relative paths are relative to the script.
 - Local ("This iPhone") documents root: `os.path.expanduser('~/Documents')`. This folder is shared with the share-sheet/Shortcuts/keyboard extensions but is not visible in the Files app.
 - iCloud Drive documents are separate (visible in Files). In `shortcuts.pythonista_url()` and the Shortcuts actions, iCloud paths use an `icloud/` / `iCloud/` prefix.

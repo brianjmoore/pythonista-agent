@@ -40,6 +40,7 @@ except ImportError:
 from api import (
     AgentSession,
     MODEL_CATALOG,
+    KEY_SERVICES,
     PROVIDER_LABELS,
     PROVIDER_MODELS,
     default_model_for_provider,
@@ -1853,7 +1854,7 @@ class AgentChatView(ui.View):
                 "- `/model [provider:model|model]` — open model picker or switch directly\n"
                 f"- `/provider <{provs}> [model]` — switch provider (`zen` aliases `opencode`, `or` aliases `openrouter`)\n"
                 "- `/steps [N|off]` — set checkpoint interval (default 25, or `off`)\n"
-                "- `/key <provider> [key]` — save API key to keychain\n"
+                "- `/key <provider|tavily> [key]` — save API key to keychain\n"
                 "- `/clear` — start a fresh conversation"
             )
             self._ui(lambda: self._eval_js(
@@ -1964,8 +1965,8 @@ class AgentChatView(ui.View):
 
         if verb == "/key":
             prov = normalize_provider(parts[1]) if len(parts) >= 2 else ""
-            if not prov or prov not in PROVIDER_MODELS:
-                notice(f"Usage: /key <{'|'.join(PROVIDER_MODELS)}> [api_key]", "warn")
+            if not prov or prov not in KEY_SERVICES:
+                notice(f"Usage: /key <{'|'.join(KEY_SERVICES)}> [api_key]", "warn")
                 return
             raw_key = parts[2].strip() if len(parts) >= 3 else ""
             if not raw_key:
@@ -2237,7 +2238,7 @@ class AgentChatView(ui.View):
                 self._ui(self._refresh_header)
                 console.hud_alert("Renamed", "success", 0.9)
         elif choice == "Manage API Keys":
-            prov = dialogs.list_dialog("Select Provider", list(PROVIDER_MODELS.keys()))
+            prov = dialogs.list_dialog("Select API Key", list(KEY_SERVICES))
             if not prov:
                 return
             try:
