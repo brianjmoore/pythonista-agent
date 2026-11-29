@@ -676,7 +676,7 @@ def run_agent(
     if is_pythonista:
         console.set_font("Menlo", 14)
 
-    print("=== Pythonista Coding Agent (Gemini / Anthropic / OpenAI / OpenCode) ===")
+    print("=== Pythonista Coding Agent (Gemini / Anthropic / OpenAI / OpenCode / OpenRouter) ===")
     print_help(session)
 
     if startup_resume:

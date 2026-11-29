@@ -1566,7 +1566,7 @@ class AgentChatView(ui.View):
                 "- `/dir [path]` — change workspace directory (supports `@self`)\n"
                 "- `/save [name]` — save or rename current session\n"
                 "- `/resume [last|#|name]` — resume a saved session\n"
-                f"- `/provider <{provs}> [model]` — switch provider (`zen` aliases `opencode`)\n"
+                f"- `/provider <{provs}> [model]` — switch provider (`zen` aliases `opencode`, `or` aliases `openrouter`)\n"
                 "- `/model <model_name|auto>` — set model\n"
                 "- `/steps [N|off]` — set checkpoint interval (default 25, or `off`)\n"
                 "- `/key <provider> [key]` — save API key to keychain\n"

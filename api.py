@@ -30,6 +30,8 @@ ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_MODELS_URL = "https://api.anthropic.com/v1/models"
 OPENCODE_MESSAGES_URL = "https://opencode.ai/inference/anthropic/v1/messages"
 OPENCODE_MODELS_URL = "https://opencode.ai/inference/openai/v1/models"
+OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 
 PROVIDER_MODELS = {
     "gemini": [
@@ -78,6 +80,16 @@ PROVIDER_MODELS = {
         "glm-5.3",
         "qwen3.8-max",
     ],
+    "openrouter": [
+        "anthropic/claude-sonnet-5.5",
+        "anthropic/claude-opus-5.5",
+        "openai/gpt-6.2-sol",
+        "google/gemini-4-neon",
+        "anthropic/claude-haiku-5.5",
+        "deepseek/deepseek-v4.1-flash",
+        "qwen/qwen4-max",
+        "moonshotai/kimi-k3.1-pro",
+    ],
 }
 
 # Backwards compatibility constant
@@ -89,6 +101,9 @@ PROVIDER_ALIASES = {
     "opencode_console": "opencode",
     "opencode-zen": "opencode",
     "opencode_zen": "opencode",
+    "or": "openrouter",
+    "open-router": "openrouter",
+    "open_router": "openrouter",
 }
 
 ENV_KEY_NAMES = {
@@ -96,6 +111,7 @@ ENV_KEY_NAMES = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
     "opencode": "OPENCODE_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
 }
 
 
@@ -143,7 +159,7 @@ def set_api_key(provider: str, api_key: str):
 def fetch_provider_models(provider: str) -> list:
     """Queries the provider's live /models endpoint and returns a list of available model IDs."""
     provider = normalize_provider(provider)
-    api_key = get_api_key(provider, required=(provider != "opencode"))
+    api_key = get_api_key(provider, required=(provider not in ("opencode", "openrouter")))
 
     if provider == "gemini":
         resp = requests.get(
@@ -218,6 +234,27 @@ def fetch_provider_models(provider: str) -> list:
             paid_chat.append((m.get("release_date") or "", mid))
         paid_chat.sort(key=lambda x: x[0], reverse=True)
         return [mid for _, mid in paid_chat]
+
+    elif provider == "openrouter":
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        resp = requests.get(
+            OPENROUTER_MODELS_URL,
+            headers=headers,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json().get("data", [])
+        data.sort(key=lambda x: x.get("created", 0), reverse=True)
+        models = []
+        for m in data:
+            mid = m.get("id", "")
+            if not mid or mid.endswith(":batch"):
+                continue
+            supported = m.get("supported_parameters")
+            if supported is not None and "tools" not in supported:
+                continue
+            models.append(mid)
+        return models
 
     else:
         raise ValueError(f"Unknown provider '{provider}'. Choose from: {', '.join(PROVIDER_MODELS)}")
@@ -342,7 +379,7 @@ def _generate_session_id() -> str:
 
 
 class AgentSession:
-    """Manages conversation state and API calls across Gemini, Anthropic, OpenAI, and OpenCode Console."""
+    """Manages conversation state and API calls across Gemini, Anthropic, OpenAI, OpenCode Console, and OpenRouter."""
 
     def __init__(self, provider: str = "gemini", model: str = None):
         self.provider = normalize_provider(provider)
@@ -350,7 +387,7 @@ class AgentSession:
             raise ValueError(f"Unsupported provider: {self.provider}")
         self.model = model  # If None, uses PROVIDER_MODELS[self.provider] with fallback
         self.last_interaction_id = None  # Used by Gemini stateful Interactions API / OpenAI Responses API
-        self.messages = []  # Used by Anthropic / OpenCode Console (Messages API)
+        self.messages = []  # Used by Anthropic / OpenCode Console / OpenRouter
         self.history = []  # Provider-agnostic display transcript for resume previews
         self.session_id = _generate_session_id()
         self.name = None
@@ -554,6 +591,24 @@ class AgentSession:
             else:
                 resp = self._send_openai(user_input, sys_prompt)
 
+        elif self.provider == "openrouter":
+            if imgs:
+                content = []
+                if user_input:
+                    content.append({"type": "text", "text": user_input})
+                for img in imgs:
+                    mime = img.get("mime_type", "image/jpeg")
+                    content.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{img['data']}"},
+                        }
+                    )
+                self.messages.append({"role": "user", "content": content})
+            else:
+                self.messages.append({"role": "user", "content": user_input})
+            resp = self._call_openrouter(sys_prompt)
+
         else:
             raise ValueError(f"Unsupported provider: {self.provider}")
 
@@ -651,6 +706,35 @@ class AgentSession:
                     }
                 )
             resp = self._send_openai(func_outputs, sys_prompt, allow_tools=allow_tools)
+
+        elif self.provider == "openrouter":
+            pending_images = []
+            for r in tool_results:
+                img, summary = _split_image_result(r["result"])
+                if img:
+                    content = summary
+                    pending_images.append(img)
+                else:
+                    content = r["result"] if isinstance(r["result"], str) else json.dumps(r["result"])
+                self.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": r["call_id"],
+                        "content": content,
+                    }
+                )
+            if pending_images:
+                img_blocks = [{"type": "text", "text": "Image(s) returned by tool call:"}]
+                for img in pending_images:
+                    mime = img.get("mime_type", "image/jpeg")
+                    img_blocks.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{img['data']}"},
+                        }
+                    )
+                self.messages.append({"role": "user", "content": img_blocks})
+            resp = self._call_openrouter(sys_prompt, allow_tools=allow_tools)
 
         else:
             raise ValueError(f"Unsupported provider: {self.provider}")
@@ -816,5 +900,84 @@ class AgentSession:
 
         if not texts and isinstance(data.get("output_text"), str) and data["output_text"].strip():
             texts.append(data["output_text"].strip())
+
+        return {"text": "\n\n".join(texts), "tool_calls": tool_calls}
+
+    def _call_openrouter(self, sys_prompt: str, allow_tools: bool = True) -> dict:
+        api_key = get_api_key("openrouter")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "HTTP-Referer": "https://github.com/pythonista-agent",
+            "X-Title": "Pythonista Coding Agent",
+        }
+        tools = get_tools_for_provider("openrouter")
+
+        def build_payload(model_name: str) -> dict:
+            payload = {
+                "model": model_name,
+                "messages": [{"role": "system", "content": sys_prompt}] + self.messages,
+                "tools": tools,
+            }
+            if not allow_tools:
+                payload["tool_choice"] = "none"
+            return payload
+
+        data = _post_with_retries(
+            url=OPENROUTER_CHAT_URL,
+            headers=headers,
+            payload_builder=build_payload,
+            models=self.get_models_to_try(),
+        )
+
+        if "error" in data and not data.get("choices"):
+            err = data["error"]
+            msg_err = err.get("message") if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"OpenRouter error: {msg_err}")
+
+        choices = data.get("choices") or []
+        if not choices:
+            return {"text": "", "tool_calls": []}
+
+        msg = choices[0].get("message") or {}
+        raw_content = msg.get("content")
+        raw_tool_calls = msg.get("tool_calls") or []
+
+        assistant_msg = {"role": "assistant", "content": raw_content}
+        if raw_tool_calls:
+            assistant_msg["tool_calls"] = raw_tool_calls
+        if msg.get("reasoning_details") is not None:
+            assistant_msg["reasoning_details"] = msg["reasoning_details"]
+        self.messages.append(assistant_msg)
+
+        texts = []
+        if isinstance(raw_content, str):
+            if raw_content.strip():
+                texts.append(raw_content.strip())
+        elif isinstance(raw_content, list):
+            for part in raw_content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    t = (part.get("text") or "").strip()
+                    if t:
+                        texts.append(t)
+
+        tool_calls = []
+        for tc in raw_tool_calls:
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments") or "{}"
+            if isinstance(raw_args, str):
+                try:
+                    fargs = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    fargs = {"_raw": raw_args}
+            else:
+                fargs = raw_args
+            tool_calls.append(
+                {
+                    "id": tc.get("id"),
+                    "name": fn.get("name"),
+                    "arguments": fargs,
+                }
+            )
 
         return {"text": "\n\n".join(texts), "tool_calls": tool_calls}
