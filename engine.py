@@ -186,6 +186,10 @@ def run_turn(
     consecutive_error_rounds = 0
 
     try:
+        journal = None
+        if is_self_edit_mode():
+            from recovery import Journal
+            journal = Journal(session, user_input, images)
         sys_prompt = build_system_prompt()
         cb.on_status(f"Calling model ({session.active_model_label})...")
 
@@ -197,13 +201,16 @@ def run_turn(
         response = session.send_user_message(user_input, sys_prompt, images=images)
 
         while True:
+            text = (response.get("text") or "").strip()
+            tool_calls = response.get("tool_calls") or []
+
+            parsed_calls = _parse_tool_calls(tool_calls, step_count)
+            if journal:
+                journal.record('response', text=text, calls=parsed_calls)
             if _is_cancelled(cancel_event):
                 session.restore(turn_snapshot)
                 cb.on_cancelled()
                 return False
-
-            text = (response.get("text") or "").strip()
-            tool_calls = response.get("tool_calls") or []
 
             if not text and not tool_calls:
                 cb.on_warning("Model returned an empty response.")
@@ -214,8 +221,6 @@ def run_turn(
 
             if not tool_calls:
                 break
-
-            parsed_calls = _parse_tool_calls(tool_calls, step_count)
 
             # Check stuck-loop and soft-checkpoint conditions BEFORE executing pending tools
             pause_reason = None
@@ -279,6 +284,8 @@ def run_turn(
                     cb.on_status("Wrapping up...")
                     final_resp = session.send_tool_results(wrap_results, sys_prompt, allow_tools=False)
                     final_text = (final_resp.get("text") or "").strip()
+                    if journal:
+                        journal.record('response', text=final_text, calls=_parse_tool_calls(final_resp.get('tool_calls') or [], step_count))
                     if final_text:
                         cb.on_assistant_text(final_text)
                     else:
@@ -299,6 +306,8 @@ def run_turn(
                 cb.on_status(f"Step {step_count}: {fname}...")
                 cb.on_tool_start(call_id, fname, fargs)
 
+                if journal:
+                    journal.record('start', id=call_id)
                 t0 = time.monotonic()
                 is_err = False
                 try:
@@ -318,6 +327,8 @@ def run_turn(
                     is_err = True
 
                 elapsed = time.monotonic() - t0
+                if journal:
+                    journal.record('result', id=call_id, result=result, error=is_err)
                 cb.on_tool_end(call_id, fname, fargs, result, is_err, elapsed)
 
                 tool_results.append({
@@ -343,7 +354,7 @@ def run_turn(
         if session.turn_count > 0:
             saved_ok, save_err = persist_session(session)
             if not saved_ok:
-                cb.on_warning(f"Auto-save failed: {save_err}")
+                cb.on_warning(f"Auto-save failed: {save_err}" + (f". Recovery transcript: {journal.path}" if journal else ""))
 
         ok = True
         return True

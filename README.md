@@ -88,3 +88,11 @@ All file and execution tools are sandboxed to the active workspace root (`WORKSP
 - `run_python_script(filepath)` — Execute a workspace Python file and capture `stdout`, `stderr`, or tracebacks.
 - `run_python_code(code)` — Execute temporary Python code directly in the live Pythonista interpreter.
 - `read_skill(path)` / `list_skill_files(skill=None)` — Load reference docs from `skills/` on demand.
+
+## Self-edit conversation recovery
+
+Each self-edit turn gets its own timestamped UTF-8 JSON Lines file in **This iPhone/iPad → Agent Recovery** (`~/Documents/Agent Recovery`), outside the repository. The first record contains the prior display history and current prompt. Later records contain this turn’s replies, requested calls, dispatch markers and results. These files do not depend on the normal session saver. If a recovery write fails the turn stops rather than dispatching another tool.
+
+If the agent stops launching, open the file for the affected turn as text in Pythonista. After repairing the agent, run `recover_session.py`, choose the transcript number, and open the new **Recovered …** session from saved sessions. Import does not contact a provider or execute calls. The next prompt includes the recovered text as context; image attachments from the recovered conversation are represented to the model by label, not re-uploaded. A started call with no recorded result has an unknown outcome: inspect the workspace before asking for further edits.
+
+Transcripts may contain sensitive prompts, source, and tool output. They remain local and are not deleted by normal session saves or session deletion. Remove old files manually when no longer needed. No source-file backups are made.
