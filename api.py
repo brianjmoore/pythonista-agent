@@ -33,64 +33,308 @@ OPENCODE_MODELS_URL = "https://opencode.ai/inference/openai/v1/models"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 
-PROVIDER_MODELS = {
-    "gemini": [
-        "gemini-4-neon",
-        "gemini-4-carbon",
-        "gemini-4-hydrogen",
-        "gemini-4-argon",
-        "gemini-3.8-flash",
-        "gemini-3.7-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-pro-preview",
-        "gemini-3-flash-preview",
-    ],
-    "anthropic": [
-        "claude-sonnet-5-5",
-        "claude-opus-5-5",
-        "claude-fable-5-2",
-        "claude-haiku-5-5",
-        "claude-fable-5-1",
-        "claude-opus-5",
-        "claude-sonnet-5",
-    ],
-    "openai": [
-        "gpt-6.2-sol",
-        "gpt-6.2-astra",
-        "gpt-6.1-terra",
-        "gpt-6-luna",
-        "gpt-6.1-sol",
-        "gpt-6-sol",
-        "gpt-5.6-sol",
-        "gpt-5.5",
-        "gpt-5.4",
-        "gpt-5.4-mini",
-    ],
-    "opencode": [
-        "claude-sonnet-5-5",
-        "claude-opus-5-5",
-        "gpt-6.2-sol",
-        "gemini-4-neon",
-        "claude-haiku-5-5",
-        "gpt-6.1-sol",
-        "deepseek-v4.1-flash",
-        "kimi-k3.1-pro",
-        "glm-5.3",
-        "qwen3.8-max",
-    ],
-    "openrouter": [
-        "anthropic/claude-sonnet-5.5",
-        "anthropic/claude-opus-5.5",
-        "openai/gpt-6.2-sol",
-        "google/gemini-4-neon",
-        "anthropic/claude-haiku-5.5",
-        "deepseek/deepseek-v4.1-flash",
-        "qwen/qwen4-max",
-        "moonshotai/kimi-k3.1-pro",
-    ],
+PROVIDER_LABELS = {
+    "gemini": "Gemini",
+    "anthropic": "Anthropic",
+    "openai": "OpenAI",
+    "opencode": "OpenCode",
+    "openrouter": "OpenRouter",
 }
+
+USE_GROUPS = [
+    "Everyday Coding",
+    "Deep Reasoning",
+    "Fast & Light",
+    "Creative & Prose",
+]
+
+FAMILY_GROUPS = [
+    "Claude",
+    "Gemini",
+    "GPT",
+    "Open Weights",
+]
+
+# Flat curated catalog of (provider, model) entries organized by family and typical use.
+MODEL_CATALOG = [
+    # --- Claude family ---
+    {
+        "provider": "anthropic",
+        "model": "claude-sonnet-5-5",
+        "label": "Claude Sonnet 5.5",
+        "family": "Claude",
+        "use": "Everyday Coding",
+        "note": "Balanced coding & tool use",
+    },
+    {
+        "provider": "anthropic",
+        "model": "claude-opus-5-5",
+        "label": "Claude Opus 5.5",
+        "family": "Claude",
+        "use": "Deep Reasoning",
+        "note": "Complex architecture & debugging",
+    },
+    {
+        "provider": "anthropic",
+        "model": "claude-haiku-5-5",
+        "label": "Claude Haiku 5.5",
+        "family": "Claude",
+        "use": "Fast & Light",
+        "note": "Quick edits & low latency",
+    },
+    {
+        "provider": "anthropic",
+        "model": "claude-fable-5-2",
+        "label": "Claude Fable 5.2",
+        "family": "Claude",
+        "use": "Creative & Prose",
+        "note": "Writing, docs & brainstorming",
+    },
+    # --- Gemini family ---
+    {
+        "provider": "gemini",
+        "model": "gemini-4-neon",
+        "label": "Gemini 4 Neon",
+        "family": "Gemini",
+        "use": "Everyday Coding",
+        "note": "Strong general coding & tools",
+    },
+    {
+        "provider": "gemini",
+        "model": "gemini-4-carbon",
+        "label": "Gemini 4 Carbon",
+        "family": "Gemini",
+        "use": "Deep Reasoning",
+        "note": "Heavy reasoning & large refactors",
+    },
+    {
+        "provider": "gemini",
+        "model": "gemini-4-argon",
+        "label": "Gemini 4 Argon",
+        "family": "Gemini",
+        "use": "Everyday Coding",
+        "note": "Steady all-rounder",
+    },
+    {
+        "provider": "gemini",
+        "model": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen",
+        "family": "Gemini",
+        "use": "Fast & Light",
+        "note": "Snappy responses & simple tasks",
+    },
+    {
+        "provider": "gemini",
+        "model": "gemini-3.8-flash",
+        "label": "Gemini 3.8 Flash",
+        "family": "Gemini",
+        "use": "Fast & Light",
+        "note": "Fast, economical flash tier",
+    },
+    {
+        "provider": "gemini",
+        "model": "gemini-3.5-flash-lite",
+        "label": "Gemini 3.5 Flash Lite",
+        "family": "Gemini",
+        "use": "Fast & Light",
+        "note": "Ultra-lightweight & cheap",
+    },
+    {
+        "provider": "gemini",
+        "model": "gemini-3.1-pro-preview",
+        "label": "Gemini 3.1 Pro Preview",
+        "family": "Gemini",
+        "use": "Deep Reasoning",
+        "note": "Pro-tier reasoning preview",
+    },
+    # --- GPT family ---
+    {
+        "provider": "openai",
+        "model": "gpt-6.2-sol",
+        "label": "GPT-6.2 Sol",
+        "family": "GPT",
+        "use": "Everyday Coding",
+        "note": "Flagship everyday coding",
+    },
+    {
+        "provider": "openai",
+        "model": "gpt-6.2-astra",
+        "label": "GPT-6.2 Astra",
+        "family": "GPT",
+        "use": "Deep Reasoning",
+        "note": "Deep multi-step reasoning",
+    },
+    {
+        "provider": "openai",
+        "model": "gpt-6.1-terra",
+        "label": "GPT-6.1 Terra",
+        "family": "GPT",
+        "use": "Everyday Coding",
+        "note": "Reliable workhorse coding",
+    },
+    {
+        "provider": "openai",
+        "model": "gpt-6-luna",
+        "label": "GPT-6 Luna",
+        "family": "GPT",
+        "use": "Fast & Light",
+        "note": "Fast & cost-efficient",
+    },
+    {
+        "provider": "openai",
+        "model": "gpt-5.4-mini",
+        "label": "GPT-5.4 Mini",
+        "family": "GPT",
+        "use": "Fast & Light",
+        "note": "Compact & speedy",
+    },
+    # --- OpenCode Console (Zen) ---
+    {
+        "provider": "opencode",
+        "model": "claude-sonnet-5-5",
+        "label": "Claude Sonnet 5.5",
+        "family": "Claude",
+        "use": "Everyday Coding",
+        "note": "Balanced coding via OpenCode",
+    },
+    {
+        "provider": "opencode",
+        "model": "claude-opus-5-5",
+        "label": "Claude Opus 5.5",
+        "family": "Claude",
+        "use": "Deep Reasoning",
+        "note": "Deep reasoning via OpenCode",
+    },
+    {
+        "provider": "opencode",
+        "model": "gpt-6.2-sol",
+        "label": "GPT-6.2 Sol",
+        "family": "GPT",
+        "use": "Everyday Coding",
+        "note": "Flagship GPT via OpenCode",
+    },
+    {
+        "provider": "opencode",
+        "model": "gemini-4-neon",
+        "label": "Gemini 4 Neon",
+        "family": "Gemini",
+        "use": "Everyday Coding",
+        "note": "Gemini flagship via OpenCode",
+    },
+    {
+        "provider": "opencode",
+        "model": "claude-haiku-5-5",
+        "label": "Claude Haiku 5.5",
+        "family": "Claude",
+        "use": "Fast & Light",
+        "note": "Fast edits via OpenCode",
+    },
+    {
+        "provider": "opencode",
+        "model": "deepseek-v4.1-flash",
+        "label": "DeepSeek V4.1 Flash",
+        "family": "Open Weights",
+        "use": "Fast & Light",
+        "note": "Fast open-weights coding",
+    },
+    {
+        "provider": "opencode",
+        "model": "kimi-k3.1-pro",
+        "label": "Kimi K3.1 Pro",
+        "family": "Open Weights",
+        "use": "Deep Reasoning",
+        "note": "Long-context reasoning",
+    },
+    {
+        "provider": "opencode",
+        "model": "glm-5.3",
+        "label": "GLM-5.3",
+        "family": "Open Weights",
+        "use": "Everyday Coding",
+        "note": "General open-weights coding",
+    },
+    {
+        "provider": "opencode",
+        "model": "qwen3.8-max",
+        "label": "Qwen 3.8 Max",
+        "family": "Open Weights",
+        "use": "Deep Reasoning",
+        "note": "Strong open-weights reasoning",
+    },
+    # --- OpenRouter ---
+    {
+        "provider": "openrouter",
+        "model": "anthropic/claude-sonnet-5.5",
+        "label": "Claude Sonnet 5.5",
+        "family": "Claude",
+        "use": "Everyday Coding",
+        "note": "Balanced coding via OpenRouter",
+    },
+    {
+        "provider": "openrouter",
+        "model": "anthropic/claude-opus-5.5",
+        "label": "Claude Opus 5.5",
+        "family": "Claude",
+        "use": "Deep Reasoning",
+        "note": "Deep reasoning via OpenRouter",
+    },
+    {
+        "provider": "openrouter",
+        "model": "openai/gpt-6.2-sol",
+        "label": "GPT-6.2 Sol",
+        "family": "GPT",
+        "use": "Everyday Coding",
+        "note": "Flagship GPT via OpenRouter",
+    },
+    {
+        "provider": "openrouter",
+        "model": "google/gemini-4-neon",
+        "label": "Gemini 4 Neon",
+        "family": "Gemini",
+        "use": "Everyday Coding",
+        "note": "Gemini flagship via OpenRouter",
+    },
+    {
+        "provider": "openrouter",
+        "model": "anthropic/claude-haiku-5.5",
+        "label": "Claude Haiku 5.5",
+        "family": "Claude",
+        "use": "Fast & Light",
+        "note": "Fast edits via OpenRouter",
+    },
+    {
+        "provider": "openrouter",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "label": "DeepSeek V4.1 Flash",
+        "family": "Open Weights",
+        "use": "Fast & Light",
+        "note": "Fast open-weights coding",
+    },
+    {
+        "provider": "openrouter",
+        "model": "qwen/qwen4-max",
+        "label": "Qwen 4 Max",
+        "family": "Open Weights",
+        "use": "Deep Reasoning",
+        "note": "Strong open-weights reasoning",
+    },
+    {
+        "provider": "openrouter",
+        "model": "moonshotai/kimi-k3.1-pro",
+        "label": "Kimi K3.1 Pro",
+        "family": "Open Weights",
+        "use": "Deep Reasoning",
+        "note": "Long-context reasoning",
+    },
+]
+
+# Derived per-provider model lists (preserves provider order & backwards compatibility)
+PROVIDER_MODELS = {prov: [] for prov in PROVIDER_LABELS}
+for _entry in MODEL_CATALOG:
+    PROVIDER_MODELS[_entry["provider"]].append(_entry["model"])
+
+DEFAULT_PROVIDER = "gemini"
+DEFAULT_MODEL = PROVIDER_MODELS[DEFAULT_PROVIDER][0]
 
 # Backwards compatibility constant
 MODELS = PROVIDER_MODELS["gemini"]
@@ -119,6 +363,67 @@ def normalize_provider(provider: str) -> str:
     """Normalizes a provider name and resolves aliases (e.g. 'zen' -> 'opencode')."""
     p = (provider or "").strip().lower()
     return PROVIDER_ALIASES.get(p, p)
+
+
+def default_model_for_provider(provider: str) -> str:
+    """Returns the default curated model ID for a provider."""
+    provider = normalize_provider(provider)
+    models = PROVIDER_MODELS.get(provider)
+    if not models:
+        raise ValueError(f"Unknown provider '{provider}'. Choose from: {', '.join(PROVIDER_MODELS)}")
+    return models[0]
+
+
+def find_catalog_entry(provider: str, model: str) -> dict:
+    """Looks up a (provider, model) pair in MODEL_CATALOG, or returns None."""
+    provider = normalize_provider(provider)
+    for entry in MODEL_CATALOG:
+        if entry["provider"] == provider and entry["model"] == model:
+            return entry
+    return None
+
+
+def get_grouped_models(group_by: str = "use", prioritize_configured: bool = True) -> list:
+    """
+    Returns a list of `(section_title, [catalog_entry, ...])` tuples grouped by:
+      - 'use':      USE_GROUPS (Everyday Coding, Deep Reasoning, Fast & Light, Creative & Prose)
+      - 'family':   FAMILY_GROUPS (Claude, Gemini, GPT, Open Weights)
+      - 'provider': PROVIDER_LABELS (Gemini, Anthropic, OpenAI, OpenCode, OpenRouter)
+
+    When `prioritize_configured` is True, entries whose provider has an API key set
+    appear before unconfigured providers within each section.
+    """
+    key_status = {p: bool(get_api_key(p, required=False)) for p in PROVIDER_LABELS}
+
+    def _sort_entries(entries: list) -> list:
+        if not prioritize_configured:
+            return list(entries)
+        return sorted(entries, key=lambda e: (0 if key_status.get(e["provider"]) else 1))
+
+    mode = (group_by or "use").strip().lower()
+    sections = []
+
+    if mode == "family":
+        for fam in FAMILY_GROUPS:
+            rows = [e for e in MODEL_CATALOG if e["family"] == fam]
+            if rows:
+                sections.append((fam, _sort_entries(rows)))
+    elif mode == "provider":
+        provs = list(PROVIDER_LABELS.keys())
+        if prioritize_configured:
+            provs.sort(key=lambda p: (0 if key_status.get(p) else 1))
+        for prov in provs:
+            rows = [e for e in MODEL_CATALOG if e["provider"] == prov]
+            if rows:
+                status = "" if key_status.get(prov) else " (no key)"
+                sections.append((f"{PROVIDER_LABELS[prov]}{status}", rows))
+    else:
+        for use in USE_GROUPS:
+            rows = [e for e in MODEL_CATALOG if e["use"] == use]
+            if rows:
+                sections.append((use, _sort_entries(rows)))
+
+    return sections
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
 
@@ -263,99 +568,89 @@ def fetch_provider_models(provider: str) -> list:
 def _post_with_retries(
     url: str,
     headers: dict,
-    payload_builder,
-    models: list,
-    max_retries_per_model: int = 3,
+    payload: dict,
+    model_name: str,
+    max_retries: int = 3,
 ) -> dict:
-    """Generic HTTP POST helper with exponential backoff and model fallback."""
+    """Generic HTTP POST helper with exponential backoff for transient errors."""
     last_error = None
-    for idx, model_name in enumerate(models):
-        request_body = payload_builder(model_name)
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=180,
+            )
 
-        for attempt in range(1, max_retries_per_model + 1):
-            try:
-                response = requests.post(
-                    url,
-                    headers=headers,
-                    json=request_body,
-                    timeout=180,
-                )
+            if response.status_code in RETRYABLE_STATUS_CODES:
+                try:
+                    err_json = response.json().get("error", {})
+                    err_msg = (
+                        err_json.get("message")
+                        if isinstance(err_json, dict)
+                        else str(err_json)
+                    ) or response.reason
+                except Exception:
+                    err_msg = response.reason
 
-                if response.status_code in RETRYABLE_STATUS_CODES:
-                    try:
-                        err_json = response.json().get("error", {})
-                        err_msg = (
-                            err_json.get("message")
-                            if isinstance(err_json, dict)
-                            else str(err_json)
-                        ) or response.reason
-                    except Exception:
-                        err_msg = response.reason
-
-                    wait = (2 ** (attempt - 1)) + random.uniform(0.2, 0.8)
-                    cprint(
-                        f"  [HTTP {response.status_code} on {model_name}: {err_msg} "
-                        f"— retrying in {wait:.1f}s ({attempt}/{max_retries_per_model})]",
-                        1.0, 0.6, 0.0,
-                    )
-                    time.sleep(wait)
-                    last_error = requests.exceptions.HTTPError(
-                        f"{response.status_code} {err_msg} (model: {model_name})"
-                    )
-                    continue
-
-                if not response.ok:
-                    try:
-                        err_json = response.json().get("error", {})
-                        err_msg = (
-                            err_json.get("message")
-                            if isinstance(err_json, dict)
-                            else str(err_json)
-                        ) or response.text
-                    except Exception:
-                        err_msg = response.text or response.reason
-                    raise requests.exceptions.HTTPError(
-                        f"HTTP {response.status_code} ({model_name}): {err_msg}",
-                        response=response,
-                    )
-
-                return response.json()
-
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
                 wait = (2 ** (attempt - 1)) + random.uniform(0.2, 0.8)
                 cprint(
-                    f"  [Connection/Timeout on {model_name} — retrying in {wait:.1f}s]",
+                    f"  [HTTP {response.status_code} on {model_name}: {err_msg} "
+                    f"— retrying in {wait:.1f}s ({attempt}/{max_retries})]",
                     1.0, 0.6, 0.0,
                 )
                 time.sleep(wait)
-                last_error = e
-            except requests.exceptions.HTTPError as e:
-                last_error = e
-                # If a model name isn't found (404) or inaccessible, allow fallback to next model
-                if e.response is not None and e.response.status_code in (400, 404) and len(models) > 1:
-                    break
-                raise
+                last_error = requests.exceptions.HTTPError(
+                    f"{response.status_code} {err_msg} (model: {model_name})",
+                    response=response,
+                )
+                continue
 
-        if idx < len(models) - 1:
-            cprint(f"  [{model_name} unavailable, falling back to next model...]", 1.0, 0.5, 0.0)
+            if not response.ok:
+                try:
+                    err_json = response.json().get("error", {})
+                    err_msg = (
+                        err_json.get("message")
+                        if isinstance(err_json, dict)
+                        else str(err_json)
+                    ) or response.text
+                except Exception:
+                    err_msg = response.text or response.reason
+                raise requests.exceptions.HTTPError(
+                    f"HTTP {response.status_code} ({model_name}): {err_msg}",
+                    response=response,
+                )
 
-    raise last_error or RuntimeError("All configured models failed to respond.")
+            return response.json()
+
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            wait = (2 ** (attempt - 1)) + random.uniform(0.2, 0.8)
+            cprint(
+                f"  [Connection/Timeout on {model_name} — retrying in {wait:.1f}s ({attempt}/{max_retries})]",
+                1.0, 0.6, 0.0,
+            )
+            time.sleep(wait)
+            last_error = e
+
+    raise last_error or RuntimeError(f"Model '{model_name}' failed to respond after {max_retries} attempts.")
 
 
-def call_interactions_api(payload: dict, max_retries_per_model: int = 3, models: list = None) -> dict:
-    """Calls the Gemini Interactions API with exponential backoff and model fallback."""
+def call_interactions_api(payload: dict, model: str = None, max_retries: int = 3) -> dict:
+    """Calls the Gemini Interactions API with exponential backoff on transient errors."""
     api_key = get_api_key("gemini")
     headers = {
         "Content-Type": "application/json",
         "x-goog-api-key": api_key,
     }
-    target_models = models or PROVIDER_MODELS["gemini"]
+    target_model = model or payload.get("model") or DEFAULT_MODEL
+    request_body = {**payload, "model": target_model}
     return _post_with_retries(
         url=INTERACTIONS_URL,
         headers=headers,
-        payload_builder=lambda m: {**payload, "model": m},
-        models=target_models,
-        max_retries_per_model=max_retries_per_model,
+        payload=request_body,
+        model_name=target_model,
+        max_retries=max_retries,
     )
 
 
@@ -381,11 +676,11 @@ def _generate_session_id() -> str:
 class AgentSession:
     """Manages conversation state and API calls across Gemini, Anthropic, OpenAI, OpenCode Console, and OpenRouter."""
 
-    def __init__(self, provider: str = "gemini", model: str = None):
+    def __init__(self, provider: str = DEFAULT_PROVIDER, model: str = None):
         self.provider = normalize_provider(provider)
         if self.provider not in PROVIDER_MODELS:
             raise ValueError(f"Unsupported provider: {self.provider}")
-        self.model = model  # If None, uses PROVIDER_MODELS[self.provider] with fallback
+        self.model = (model or "").strip() or default_model_for_provider(self.provider)
         self.last_interaction_id = None  # Used by Gemini stateful Interactions API / OpenAI Responses API
         self.messages = []  # Used by Anthropic / OpenCode Console / OpenRouter
         self.history = []  # Provider-agnostic display transcript for resume previews
@@ -397,10 +692,7 @@ class AgentSession:
 
     @property
     def active_model_label(self) -> str:
-        if self.model:
-            return f"{self.provider}:{self.model}"
-        default_primary = PROVIDER_MODELS[self.provider][0]
-        return f"{self.provider}:{default_primary} (auto-fallback)"
+        return f"{self.provider}:{self.model}"
 
     @property
     def turn_count(self) -> int:
@@ -421,11 +713,6 @@ class AgentSession:
                     return "[Image]" if len(imgs) == 1 else f"[{len(imgs)} images]"
         return self.session_id
 
-    def get_models_to_try(self) -> list:
-        if self.model:
-            return [self.model]
-        return PROVIDER_MODELS[self.provider]
-
     def reset(self):
         self.last_interaction_id = None
         self.messages = []
@@ -443,11 +730,28 @@ class AgentSession:
                 f"Unknown provider '{provider}'. Available: {', '.join(PROVIDER_MODELS)}"
             )
         self.provider = provider
-        self.model = model
+        self.model = (model or "").strip() or default_model_for_provider(provider)
         self.reset()
 
-    def set_model(self, model: str = None):
-        self.model = model
+    def set_model(self, model: str):
+        self.model = (model or "").strip() or default_model_for_provider(self.provider)
+
+    def select_model(self, provider: str, model: str) -> bool:
+        """
+        Selects a `(provider, model)` pair.
+        Returns True if the provider changed (session was reset), False if only the model changed.
+        """
+        norm_prov = normalize_provider(provider)
+        if norm_prov not in PROVIDER_MODELS:
+            raise ValueError(
+                f"Unknown provider '{provider}'. Available: {', '.join(PROVIDER_MODELS)}"
+            )
+        target_model = (model or "").strip() or default_model_for_provider(norm_prov)
+        if norm_prov != self.provider:
+            self.set_provider(norm_prov, target_model)
+            return True
+        self.model = target_model
+        return False
 
     def _record_history(self, role: str, text: str, images: list = None):
         cleaned = (text or "").strip()
@@ -518,11 +822,11 @@ class AgentSession:
 
     def load_from_dict(self, data: dict):
         """Restores session state in-place from a serialized session dictionary."""
-        provider = normalize_provider(data.get("provider") or "gemini")
+        provider = normalize_provider(data.get("provider") or DEFAULT_PROVIDER)
         if provider not in PROVIDER_MODELS:
             raise ValueError(f"Unsupported provider in saved session: '{provider}'")
         self.provider = provider
-        self.model = data.get("model")
+        self.model = (data.get("model") or "").strip() or default_model_for_provider(provider)
         self.last_interaction_id = data.get("last_interaction_id")
         self.messages = copy.deepcopy(data.get("messages") or [])
         self.history = copy.deepcopy(data.get("history") or [])
@@ -753,7 +1057,7 @@ class AgentSession:
         if self.last_interaction_id:
             payload["previous_interaction_id"] = self.last_interaction_id
 
-        data = call_interactions_api(payload, models=self.get_models_to_try())
+        data = call_interactions_api(payload, model=self.model)
         self.last_interaction_id = data.get("id", self.last_interaction_id)
         steps = data.get("steps", [])
 
@@ -803,23 +1107,21 @@ class AgentSession:
             }
         tools = get_tools_for_provider(self.provider)
 
-        def build_payload(model_name: str) -> dict:
-            payload = {
-                "model": model_name,
-                "max_tokens": 8192,
-                "system": sys_prompt,
-                "tools": tools,
-                "messages": self.messages,
-            }
-            if not allow_tools:
-                payload["tool_choice"] = {"type": "none"}
-            return payload
+        payload = {
+            "model": self.model,
+            "max_tokens": 8192,
+            "system": sys_prompt,
+            "tools": tools,
+            "messages": self.messages,
+        }
+        if not allow_tools:
+            payload["tool_choice"] = {"type": "none"}
 
         data = _post_with_retries(
             url=url,
             headers=headers,
-            payload_builder=build_payload,
-            models=self.get_models_to_try(),
+            payload=payload,
+            model_name=self.model,
         )
 
         content_blocks = data.get("content", [])
@@ -855,24 +1157,22 @@ class AgentSession:
         }
         tools = get_tools_for_provider("openai")
 
-        def build_payload(model_name: str) -> dict:
-            payload = {
-                "model": model_name,
-                "instructions": sys_prompt,
-                "input": current_input,
-                "tools": tools,
-            }
-            if not allow_tools:
-                payload["tool_choice"] = "none"
-            if self.last_interaction_id:
-                payload["previous_response_id"] = self.last_interaction_id
-            return payload
+        payload = {
+            "model": self.model,
+            "instructions": sys_prompt,
+            "input": current_input,
+            "tools": tools,
+        }
+        if not allow_tools:
+            payload["tool_choice"] = "none"
+        if self.last_interaction_id:
+            payload["previous_response_id"] = self.last_interaction_id
 
         data = _post_with_retries(
             url=OPENAI_RESPONSES_URL,
             headers=headers,
-            payload_builder=build_payload,
-            models=self.get_models_to_try(),
+            payload=payload,
+            model_name=self.model,
         )
 
         self.last_interaction_id = data.get("id", self.last_interaction_id)
@@ -913,21 +1213,19 @@ class AgentSession:
         }
         tools = get_tools_for_provider("openrouter")
 
-        def build_payload(model_name: str) -> dict:
-            payload = {
-                "model": model_name,
-                "messages": [{"role": "system", "content": sys_prompt}] + self.messages,
-                "tools": tools,
-            }
-            if not allow_tools:
-                payload["tool_choice"] = "none"
-            return payload
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "system", "content": sys_prompt}] + self.messages,
+            "tools": tools,
+        }
+        if not allow_tools:
+            payload["tool_choice"] = "none"
 
         data = _post_with_retries(
             url=OPENROUTER_CHAT_URL,
             headers=headers,
-            payload_builder=build_payload,
-            models=self.get_models_to_try(),
+            payload=payload,
+            model_name=self.model,
         )
 
         if "error" in data and not data.get("choices"):

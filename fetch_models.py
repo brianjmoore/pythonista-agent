@@ -21,7 +21,7 @@ for _mod in list(sys.modules.values()):
         _pm.update(PROVIDER_MODELS)
 
 def main():
-    print("=== Configured Default Fallback Chains (PROVIDER_MODELS) ===")
+    print("=== Configured Model Catalog (PROVIDER_MODELS) ===")
     for prov, defaults in PROVIDER_MODELS.items():
         print(f"  {prov}: {', '.join(defaults)}")
 

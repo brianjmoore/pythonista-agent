@@ -39,9 +39,14 @@ except ImportError:
 
 from api import (
     AgentSession,
+    MODEL_CATALOG,
+    PROVIDER_LABELS,
     PROVIDER_MODELS,
+    default_model_for_provider,
     fetch_provider_models,
+    find_catalog_entry,
     get_api_key,
+    get_grouped_models,
     normalize_provider,
     set_api_key,
 )
@@ -294,30 +299,35 @@ def _tool_summary_label(name: str, args: dict) -> tuple:
 
 
 def _format_model_pill_label(session: AgentSession) -> str:
-    """Compact, readable model label for the top pill without redundant provider prefixes."""
+    """Compact, readable model label for the top pill."""
     prov = session.provider
-    is_auto = not bool(session.model)
-    model = session.model or PROVIDER_MODELS[prov][0]
+    model = session.model
+    entry = find_catalog_entry(prov, model)
+
+    if entry:
+        label = entry["label"]
+        if prov == "opencode":
+            return f"Zen · {label}"
+        if prov == "openrouter":
+            return f"OR · {label}"
+        return label
 
     if prov == "gemini" and model.startswith("gemini"):
-        base = model
-    elif prov == "anthropic" and model.startswith("claude"):
-        base = model
-    elif prov == "openai" and (
+        return model
+    if prov == "anthropic" and model.startswith("claude"):
+        return model
+    if prov == "openai" and (
         model.startswith("gpt")
         or model.startswith("o1")
         or model.startswith("o3")
         or model.startswith("o4")
     ):
-        base = model
-    elif prov == "opencode":
-        base = f"zen · {model.split('/', 1)[-1]}"
-    elif prov == "openrouter":
-        base = f"OR · {model.split('/', 1)[-1]}"
-    else:
-        base = f"{prov} · {model}"
-
-    return f"{base} · auto" if is_auto else base
+        return model
+    if prov == "opencode":
+        return f"Zen · {model.split('/', 1)[-1]}"
+    if prov == "openrouter":
+        return f"OR · {model.split('/', 1)[-1]}"
+    return f"{prov} · {model}"
 
 
 def build_shell_html(dark: bool) -> str:
@@ -901,6 +911,200 @@ class SessionsListView(ui.View):
 
 
 # ---------------------------------------------------------------------------
+# Native Flat Model & Provider Picker View
+# ---------------------------------------------------------------------------
+
+_MODEL_GROUP_MODES = ("use", "family", "provider")
+_last_model_group_idx = 0
+
+
+class ModelPickerView(ui.View):
+    """Flat, sectioned (model + provider) picker grouped by typical use, family, or provider."""
+
+    def __init__(self, current_provider: str, current_model: str, on_select):
+        super().__init__()
+        self.name = "Select Model"
+        self.current_provider = normalize_provider(current_provider)
+        self.current_model = current_model
+        self.on_select = on_select
+
+        dark = _is_dark_mode()
+        self.colors = _theme_colors(dark)
+        self.background_color = self.colors["bg"]
+
+        self.right_button_items = [
+            ui.ButtonItem(title="Custom / Live", action=self._tapped_custom_or_live),
+        ]
+
+        # Top grouping bar
+        self.seg_bar = ui.View(background_color=self.colors["bar_bg"])
+        self.seg = ui.SegmentedControl(
+            segments=["By Use", "By Family", "By Provider"],
+            selected_index=_last_model_group_idx,
+            tint_color=self.colors["accent"],
+            action=self._grouping_changed,
+        )
+        self.seg_border = ui.View(background_color=self.colors["border"])
+        self.seg_bar.add_subview(self.seg)
+        self.seg_bar.add_subview(self.seg_border)
+        self.add_subview(self.seg_bar)
+
+        # Grouped flat list of (model + provider) rows
+        self.table = ui.TableView("grouped")
+        self.table.background_color = self.colors["bg"]
+        self.table.row_height = 56
+        self.table.data_source = self
+        self.table.delegate = self
+        self.add_subview(self.table)
+
+        self._key_status = {p: bool(get_api_key(p, required=False)) for p in PROVIDER_LABELS}
+        self._sections = []
+        self._rebuild_sections()
+
+    def layout(self):
+        w, h = self.width, self.height
+        if w <= 0 or h <= 0:
+            return
+        bar_h = 46
+        self.seg_bar.frame = (0, 0, w, bar_h)
+        pad = 12
+        self.seg.frame = (pad, 8, max(80, w - pad * 2), 30)
+        self.seg_border.frame = (0, bar_h - 0.5, w, 0.5)
+        self.table.frame = (0, bar_h, w, max(40, h - bar_h))
+
+    def _current_mode(self) -> str:
+        idx = self.seg.selected_index
+        if 0 <= idx < len(_MODEL_GROUP_MODES):
+            return _MODEL_GROUP_MODES[idx]
+        return "use"
+
+    def _rebuild_sections(self):
+        mode = self._current_mode()
+        sections = get_grouped_models(group_by=mode, prioritize_configured=True)
+
+        # If active model is custom/live (not in curated catalog), show it in a "Current" section at top
+        if not find_catalog_entry(self.current_provider, self.current_model):
+            custom_entry = {
+                "provider": self.current_provider,
+                "model": self.current_model,
+                "label": self.current_model,
+                "family": "Custom",
+                "use": "Custom",
+                "note": "Custom / live model",
+            }
+            sections = [("Current", [custom_entry])] + sections
+
+        self._sections = sections
+        self.table.reload_data()
+
+    def _grouping_changed(self, sender):
+        global _last_model_group_idx
+        _last_model_group_idx = sender.selected_index
+        self._rebuild_sections()
+
+    def _finish_selection(self, provider: str, model: str):
+        if self.navigation_view:
+            self.navigation_view.pop_view()
+        else:
+            self.close()
+        if self.on_select:
+            self.on_select(provider, model)
+
+    @ui.in_background
+    def _tapped_custom_or_live(self, sender):
+        prov_items = []
+        for prov, label in PROVIDER_LABELS.items():
+            status = "key set" if self._key_status.get(prov) else "no key"
+            prov_items.append(f"{label} ({status})")
+        choice = dialogs.list_dialog("Custom / Live Model — Pick Provider", prov_items)
+        if not choice:
+            return
+        prov_idx = prov_items.index(choice)
+        prov = list(PROVIDER_LABELS.keys())[prov_idx]
+
+        action = dialogs.list_dialog(
+            PROVIDER_LABELS[prov],
+            ["Query live API models...", "Enter custom model ID..."],
+        )
+        if not action:
+            return
+
+        picked_model = None
+        if action.startswith("Query live"):
+            try:
+                console.show_activity()
+                live = fetch_provider_models(prov)
+            except Exception as e:
+                console.hud_alert(f"Fetch failed: {e}", "error", 1.5)
+                return
+            finally:
+                console.hide_activity()
+            if not live:
+                console.hud_alert("No models returned", "error", 1.2)
+                return
+            picked_model = dialogs.list_dialog(f"Live {PROVIDER_LABELS[prov]} Models", live[:60])
+        else:
+            try:
+                picked_model = console.input_alert(
+                    "Custom Model ID",
+                    f"Model ID for {PROVIDER_LABELS[prov]}:",
+                    self.current_model if prov == self.current_provider else "",
+                    "Select",
+                ).strip()
+            except Exception:
+                return
+
+        if picked_model:
+            ui.delay(lambda p=prov, m=picked_model: self._finish_selection(p, m), 0)
+
+    def tableview_number_of_sections(self, tv):
+        return len(self._sections)
+
+    def tableview_title_for_header(self, tv, section):
+        return self._sections[section][0]
+
+    def tableview_number_of_rows(self, tv, section):
+        return len(self._sections[section][1])
+
+    def tableview_cell_for_row(self, tv, section, row):
+        entry = self._sections[section][1][row]
+        prov = entry["provider"]
+        model = entry["model"]
+        is_active = (prov == self.current_provider and model == self.current_model)
+        has_key = self._key_status.get(prov, False)
+
+        cell = ui.TableViewCell("subtitle")
+        cell.background_color = self.colors["surface"]
+
+        cell.text_label.text = entry["label"]
+        cell.text_label.font = ("<system-bold>" if is_active else "<system>", 15)
+        cell.text_label.text_color = (
+            self.colors["accent"]
+            if is_active
+            else (self.colors["text"] if has_key else self.colors["muted"])
+        )
+
+        mode = self._current_mode()
+        prov_name = PROVIDER_LABELS.get(prov, prov)
+        note = entry.get("note") or model
+        if mode == "provider":
+            detail = f"{entry.get('use', '')} · {note}" if entry.get("use") else note
+        else:
+            key_hint = "" if has_key else " · no key"
+            detail = f"{prov_name} · {note}{key_hint}"
+
+        cell.detail_text_label.text = detail
+        cell.detail_text_label.font = ("<system>", 12)
+        cell.detail_text_label.text_color = self.colors["muted"]
+        cell.accessory_type = "checkmark" if is_active else "none"
+        return cell
+
+    def tableview_did_select(self, tv, section, row):
+        entry = self._sections[section][1][row]
+        self._finish_selection(entry["provider"], entry["model"])
+
+
+# ---------------------------------------------------------------------------
 # WebView & TextView Delegates
 # ---------------------------------------------------------------------------
 
@@ -971,7 +1175,7 @@ class AgentChatView(ui.View):
             border_color=self.colors["border"],
             border_width=1,
             corner_radius=8,
-            action=self._pick_provider_or_model,
+            action=self._open_model_picker,
         )
         self.ws_btn = ui.Button(
             font=("<system>", 12),
@@ -1646,8 +1850,8 @@ class AgentChatView(ui.View):
                 "- `/dir [path]` — change workspace directory (supports `@self`)\n"
                 "- `/save [name]` — save or rename current session\n"
                 "- `/resume [last|#|name]` — resume a saved session\n"
+                "- `/model [provider:model|model]` — open model picker or switch directly\n"
                 f"- `/provider <{provs}> [model]` — switch provider (`zen` aliases `opencode`, `or` aliases `openrouter`)\n"
-                "- `/model <model_name|auto>` — set model\n"
                 "- `/steps [N|off]` — set checkpoint interval (default 25, or `off`)\n"
                 "- `/key <provider> [key]` — save API key to keychain\n"
                 "- `/clear` — start a fresh conversation"
@@ -1740,38 +1944,22 @@ class AgentChatView(ui.View):
             if not prov or prov not in PROVIDER_MODELS:
                 notice(f"Usage: /provider <{'|'.join(PROVIDER_MODELS)}> [model]", "warn")
                 return
-            mod = parts[2] if len(parts) >= 3 else None
-            if self.session.turn_count > 0:
-                persist_session(self.session)
-            self.session.set_provider(prov, mod)
-            self._ui(lambda: (
-                self._refresh_header(),
-                self._render_session_history(initial_notice=f"Switched to {self.session.active_model_label} (fresh chat)"),
-            ))
+            mod = parts[2] if len(parts) >= 3 else default_model_for_provider(prov)
+            self._ui(lambda p=prov, m=mod: self._apply_model_selection(p, m))
             return
 
         if verb == "/model":
             if len(parts) < 2:
-                notice(f"Active model: {self.session.active_model_label}", "")
+                self._ui(lambda: self._open_model_picker(None))
                 return
             arg = parts[1].strip()
-            if arg.lower() in ("auto", "default"):
-                self.session.set_model(None)
-            elif ":" in arg and normalize_provider(arg.split(":", 1)[0]) in PROVIDER_MODELS:
+            if ":" in arg and normalize_provider(arg.split(":", 1)[0]) in PROVIDER_MODELS:
                 prov_raw, mod = arg.split(":", 1)
                 prov = normalize_provider(prov_raw)
-                if self.session.turn_count > 0:
-                    persist_session(self.session)
-                self.session.set_provider(prov, mod or None)
-                self._ui(lambda: (
-                    self._refresh_header(),
-                    self._render_session_history(initial_notice=f"Switched to {self.session.active_model_label} (fresh chat)"),
-                ))
+                target_mod = mod.strip() or default_model_for_provider(prov)
+                self._ui(lambda p=prov, m=target_mod: self._apply_model_selection(p, m))
                 return
-            else:
-                self.session.set_model(arg)
-            self._ui(self._refresh_header)
-            notice(f"Active model: {self.session.active_model_label}", "ok")
+            self._ui(lambda p=self.session.provider, m=arg: self._apply_model_selection(p, m))
             return
 
         if verb == "/key":
@@ -1963,78 +2151,42 @@ class AgentChatView(ui.View):
         except Exception as e:
             console.hud_alert(str(e)[:45], "error", 1.4)
 
-    @ui.in_background
-    def _pick_provider_or_model(self, sender):
+    def _open_model_picker(self, sender):
         if self._working:
             console.hud_alert("Stop current turn first", "error", 1.0)
             return
-        options = []
-        for prov in PROVIDER_MODELS:
-            marker = "● " if prov == self.session.provider else "  "
-            has_key = "key set" if get_api_key(prov, required=False) else "no key"
-            options.append(f"{marker}{prov} ({has_key})")
-        options.append("— Set specific model for current provider...")
-        options.append("— Reset model to auto fallback")
-        choice = dialogs.list_dialog("Provider & Model", options)
-        if not choice:
+        pv = ModelPickerView(
+            current_provider=self.session.provider,
+            current_model=self.session.model,
+            on_select=self._apply_model_selection,
+        )
+        if self.navigation_view:
+            self.navigation_view.push_view(pv)
+        else:
+            pv.present("sheet")
+
+    def _apply_model_selection(self, provider: str, model: str):
+        norm_prov = normalize_provider(provider)
+        target_model = (model or "").strip() or default_model_for_provider(norm_prov)
+        if norm_prov == self.session.provider and target_model == self.session.model:
             return
 
-        if choice.startswith("— Reset"):
-            self.session.set_model(None)
-            self._ui(self._refresh_header)
-            console.hud_alert("Model set to auto", "success", 0.9)
-            return
-
-        if choice.startswith("— Set specific"):
-            defaults = list(PROVIDER_MODELS.get(self.session.provider, []))
-            pick = dialogs.list_dialog(
-                f"Select {self.session.provider} model",
-                ["auto (fallback chain)", "Query live API models..."] + defaults + ["Enter custom model ID..."],
-            )
-            if not pick:
-                return
-            if pick.startswith("auto"):
-                self.session.set_model(None)
-            elif pick.startswith("Query live"):
-                try:
-                    console.show_activity()
-                    live = fetch_provider_models(self.session.provider)
-                except Exception as e:
-                    console.hud_alert(f"Fetch failed: {e}", "error", 1.4)
-                    return
-                finally:
-                    console.hide_activity()
-                picked_live = dialogs.list_dialog(f"Live {self.session.provider} models", live[:50])
-                if not picked_live:
-                    return
-                self.session.set_model(picked_live)
-            elif pick.startswith("Enter custom"):
-                try:
-                    custom = console.input_alert("Custom Model ID", f"Model for {self.session.provider}:").strip()
-                except Exception:
-                    return
-                if not custom:
-                    return
-                self.session.set_model(custom)
-            else:
-                self.session.set_model(pick)
-            self._ui(self._refresh_header)
-            console.hud_alert(self.session.active_model_label, "success", 0.9)
-            return
-
-        # Provider chosen
-        prov = choice.lstrip("● ").split(" (", 1)[0].strip()
-        if prov != self.session.provider:
+        if norm_prov != self.session.provider:
             if self.session.turn_count > 0:
                 persist_session(self.session)
-            self.session.set_provider(prov, None)
-            self._ui(lambda: (
-                self._refresh_header(),
-                self._render_session_history(
-                    initial_notice=f"Switched to {self.session.active_model_label} (fresh chat)"
-                ),
-            ))
-            self._ensure_api_key_bg(prov)
+            self.session.set_provider(norm_prov, target_model)
+            self._refresh_header()
+            self._render_session_history(
+                initial_notice=f"Switched to {self.session.active_model_label} (fresh chat)"
+            )
+            self._ensure_api_key_bg(norm_prov)
+        else:
+            self.session.set_model(target_model)
+            self._refresh_header()
+            self._eval_js(
+                f"window.appendNotice({json.dumps('Model: ' + html.escape(self.session.active_model_label))}, 'ok');"
+            )
+            self._ensure_api_key_bg(norm_prov)
 
     @ui.in_background
     def _open_menu(self, sender):
@@ -2052,7 +2204,7 @@ class AgentChatView(ui.View):
             [
                 self_item,
                 "Switch Workspace",
-                "Switch Provider / Model",
+                "Select Model",
                 "Rename Session",
                 "Manage API Keys",
                 "Copy Conversation Markdown",
@@ -2102,8 +2254,8 @@ class AgentChatView(ui.View):
                 lines.append(f"## {role}\n\n{item.get('text', '')}\n")
             clipboard.set("\n".join(lines))
             console.hud_alert("Copied transcript", "success", 0.9)
-        elif choice == "Switch Provider / Model":
-            self._pick_provider_or_model(None)
+        elif choice == "Select Model":
+            self._ui(lambda: self._open_model_picker(None))
         elif choice == "Switch Workspace":
             self._pick_workspace(None)
         elif choice == "New Chat":

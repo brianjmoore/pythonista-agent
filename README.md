@@ -4,7 +4,7 @@ An interactive, multi-provider AI coding assistant that runs directly inside **P
 
 ## Features
 
-- **Multi-provider support** — Switch seamlessly between **Gemini** (Interactions API), **Anthropic** (Messages API), **OpenAI** (Responses API), **OpenCode Console** (fka Zen, via the Console Anthropic Messages gateway), and **OpenRouter** (OpenAI-compatible Chat Completions gateway), with automatic retry/backoff and model fallback chains.
+- **Multi-provider support** — Pick any model + provider in one tap from a flat, organized catalog grouped by **typical use** (Everyday Coding, Deep Reasoning, Fast & Light, Creative & Prose), **model family** (Claude, Gemini, GPT, Open Weights), or **provider** (**Gemini**, **Anthropic**, **OpenAI**, **OpenCode Console**, **OpenRouter**), with automatic retry/backoff on transient network errors.
 - **Auto-save & session resume** — Conversations automatically save after every turn (protecting against iOS backgrounding) to `~/Documents/.pythonista-agent/sessions/`, with `/save`, `/resume` (including a native Pythonista picker), and `/sessions` commands.
 - **Sandboxed workspace tools** — List directories, read/write/patch files (auto-reloading the open file in Pythonista's editor), run workspace scripts, and execute temporary Python snippets in memory.
 - **Progressive-disclosure Pythonista skills** — Includes 9 reference skills (`pythonista-core`, `pythonista-ui`, `pythonista-scene`, `pythonista-io`, `pythonista-media`, `pythonista-sensors`, `pythonista-automation`, `pythonista-objc`, `pythonista-packages`) loaded on demand so the model knows iOS/Pythonista APIs and constraints without bloating the prompt.
@@ -16,7 +16,7 @@ An interactive, multi-provider AI coding assistant that runs directly inside **P
 | File / Folder | Purpose |
 | --- | --- |
 | `main.py` | Interactive REPL, slash commands, tool-execution loop, and editor integration. |
-| `api.py` | `AgentSession` and HTTP clients for Gemini, Anthropic, and OpenAI with retries and model fallback. |
+| `api.py` | `AgentSession`, curated `MODEL_CATALOG` (grouped by use & family), and HTTP clients for Gemini, Anthropic, OpenAI, OpenCode, and OpenRouter with transient retries. |
 | `sessions.py` | Atomic session persistence, search, listing, and deletion (`~/Documents/.pythonista-agent/sessions/`). |
 | `tools.py` | Workspace sandboxing (`safe_path`) and tool implementations (`list_directory`, `read_local_file`, `write_local_file`, `patch_local_file`, `run_python_script`, `run_python_code`). |
 | `skills_loader.py` | Progressive-disclosure loader for Markdown reference skills. |
@@ -55,9 +55,9 @@ Run `main.py` directly in Pythonista to start the interactive console session.
 | `/save [name]` | Explicitly save (and optionally name/rename) the current session. Sessions also auto-save after every turn. |
 | `/resume [last \| # \| name \| id]` | Resume a saved session and restore its provider, model, history, and workspace. With no argument, opens a native Pythonista picker (alias: `/load`). |
 | `/sessions [delete <# \| name \| id>]` | List saved sessions (most recent first) or delete a saved session. |
+| `/model [# \| provider:model \| model]` | Pick a `(provider, model)` directly from a flat list (opens interactive picker if no argument). |
+| `/models [use \| family \| provider \| live \| <provider>]` | List the organized model catalog by typical use, family, or provider, or query live API models. |
 | `/provider <gemini\|anthropic\|openai\|opencode\|openrouter> [model]` | Switch AI provider (starts a fresh session; `zen` aliases `opencode`, `or` aliases `openrouter`). |
-| `/model <model_name\|auto>` | Pin a specific model or revert to `auto` fallback. Supports `provider:model` syntax. |
-| `/models [live\|gemini\|anthropic\|openai\|opencode\|openrouter]` | List configured default fallback chains, or query live API models. |
 | `/key <gemini\|anthropic\|openai\|opencode\|openrouter> [api_key]` | Save an API key to Pythonista's keychain. |
 | `/clear` | Save the current session (if non-empty) and start a fresh conversation. |
 | `/help` | Show available commands and active provider/workspace. |

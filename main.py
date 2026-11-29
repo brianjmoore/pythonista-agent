@@ -30,10 +30,14 @@ importlib.reload(_engine_mod)
 
 from api import (
     AgentSession,
+    MODEL_CATALOG,
+    PROVIDER_LABELS,
     PROVIDER_MODELS,
     cprint,
+    default_model_for_provider,
     fetch_provider_models,
     get_api_key,
+    get_grouped_models,
     normalize_provider,
     set_api_key,
 )
@@ -75,9 +79,9 @@ def print_help(session: AgentSession):
     print("  /save [name]                                - Save current session (auto-saves every turn)")
     print("  /resume [last|#|name|id]                    - Resume a saved session (picker if no arg)")
     print("  /sessions [delete <#|name|id>]              - List or delete saved sessions")
+    print("  /model [#|provider:model|model]             - Pick model+provider (interactive picker if no arg)")
+    print(f"  /models [use|family|provider|live|{provs}] - List organized catalog or live API models")
     print(f"  /provider <{provs}> [model] - Switch AI provider (starts fresh session)")
-    print("  /model <model_name|auto>                    - Set specific model or 'auto' fallback")
-    print(f"  /models [live|{provs}]      - List default or live API models")
     print("  /steps [N|off]                              - Set tool checkpoint interval (default 25, or 'off')")
     print(f"  /key <{provs}> [api_key]    - Save API key to keychain")
     print("  /clear                                      - Start a fresh conversation")
@@ -89,29 +93,47 @@ def print_help(session: AgentSession):
     )
 
 
+def _flat_catalog_entries(group_by: str = "use") -> list:
+    """Returns a flat list of (section_title, entry) pairs in display order."""
+    flat = []
+    for sec_title, entries in get_grouped_models(group_by=group_by, prioritize_configured=True):
+        for entry in entries:
+            flat.append((sec_title, entry))
+    return flat
+
+
 def print_models(session: AgentSession, arg: str = None):
-    if arg:
-        arg = arg.lower()
-        targets = list(PROVIDER_MODELS.keys()) if arg in ("live", "all", "--live") else [normalize_provider(arg)]
+    mode = (arg or "use").strip().lower()
+    if mode in ("live", "all", "--live") or normalize_provider(mode) in PROVIDER_MODELS:
+        targets = list(PROVIDER_MODELS.keys()) if mode in ("live", "all", "--live") else [normalize_provider(mode)]
         for prov in targets:
-            if prov not in PROVIDER_MODELS:
-                cprint(f"Unknown provider '{prov}'. Choose from: {', '.join(PROVIDER_MODELS)}", 1.0, 0.3, 0.3)
-                continue
             try:
                 live = fetch_provider_models(prov)
-                print(f"\nLive {prov} models ({len(live)}):")
+                print(f"\nLive {PROVIDER_LABELS.get(prov, prov)} models ({len(live)}):")
                 print("  " + ", ".join(live[:25]) + (" ..." if len(live) > 25 else ""))
             except Exception as e:
                 cprint(f"\n[{prov} live fetch failed]: {e}", 1.0, 0.5, 0.0)
         cprint(f"\nActive: {session.active_model_label}\n", 0.4, 0.8, 1.0)
         return
 
-    print("\nConfigured Providers & Default Fallback Chains (use '/models live' to query APIs):")
-    for prov, models in PROVIDER_MODELS.items():
-        marker = "*" if prov == session.provider else " "
-        has_key = bool(get_api_key(prov, required=False))
-        key_status = "key set" if has_key else "no key"
-        print(f" {marker} {prov} ({key_status}): {', '.join(models)}")
+    group_by = mode if mode in ("use", "family", "provider") else "use"
+    key_status = {p: bool(get_api_key(p, required=False)) for p in PROVIDER_LABELS}
+    sections = get_grouped_models(group_by=group_by, prioritize_configured=True)
+
+    print(f"\nModel Catalog (grouped by {group_by} — pick with '/model <#>' or '/model <provider:model>'):")
+    idx = 1
+    for sec_title, entries in sections:
+        print(f"\n  [{sec_title}]")
+        for entry in entries:
+            prov = entry["provider"]
+            model = entry["model"]
+            marker = "*" if (prov == session.provider and model == session.model) else " "
+            key_hint = "" if key_status.get(prov) else " [no key]"
+            print(
+                f"  {marker} {idx:2d}. {entry['label']} ({PROVIDER_LABELS[prov]})"
+                f" — {entry['note']}{key_hint}  [{prov}:{model}]"
+            )
+            idx += 1
     cprint(f"\nActive: {session.active_model_label}\n", 0.4, 0.8, 1.0)
 
 
@@ -516,6 +538,8 @@ def handle_slash_command(cmd: str, session: AgentSession) -> bool:
                 1.0, 0.3, 0.3,
             )
             return True
+        if session.turn_count > 0:
+            _persist_session(session, quiet=True)
         session.set_provider(target_provider, target_model)
         cprint(f"[Switched to {session.active_model_label} — session reset]\n", 0.4, 0.8, 1.0)
         ensure_provider_key(target_provider)
@@ -523,23 +547,61 @@ def handle_slash_command(cmd: str, session: AgentSession) -> bool:
 
     if verb == "/model":
         if len(parts) < 2:
-            cprint(
-                f"Usage: /model <model_name|auto>\n"
-                f"Current: {session.active_model_label}\n"
-                f"Defaults for {session.provider}: {', '.join(PROVIDER_MODELS[session.provider])}\n",
-                1.0, 0.6, 0.0,
-            )
+            flat = _flat_catalog_entries("use")
+            if is_pythonista:
+                key_status = {p: bool(get_api_key(p, required=False)) for p in PROVIDER_LABELS}
+                labels = []
+                for sec, entry in flat:
+                    prov = entry["provider"]
+                    mod = entry["model"]
+                    active = "● " if (prov == session.provider and mod == session.model) else ""
+                    key_hint = "" if key_status.get(prov) else " [no key]"
+                    labels.append(
+                        f"{active}{entry['label']} ({PROVIDER_LABELS[prov]}) — {sec}{key_hint}"
+                    )
+                choice = dialogs.list_dialog("Select Model", labels)
+                if not choice:
+                    cprint("[Cancelled — model unchanged]\n", 1.0, 0.6, 0.0)
+                    return True
+                _, picked = flat[labels.index(choice)]
+                if picked["provider"] != session.provider and session.turn_count > 0:
+                    _persist_session(session, quiet=True)
+                reset_happened = session.select_model(picked["provider"], picked["model"])
+                suffix = " — session reset" if reset_happened else ""
+                cprint(f"[Active model: {session.active_model_label}{suffix}]\n", 0.4, 0.8, 1.0)
+                ensure_provider_key(session.provider)
+                return True
+            print_models(session, "use")
             return True
+
         arg = parts[1].strip()
-        if arg.lower() in ("auto", "default"):
-            session.set_model(None)
-        elif ":" in arg and normalize_provider(arg.split(":", 1)[0]) in PROVIDER_MODELS:
+        if arg.isdigit():
+            flat = _flat_catalog_entries("use")
+            idx = int(arg)
+            if 1 <= idx <= len(flat):
+                _, picked = flat[idx - 1]
+                if picked["provider"] != session.provider and session.turn_count > 0:
+                    _persist_session(session, quiet=True)
+                reset_happened = session.select_model(picked["provider"], picked["model"])
+                suffix = " — session reset" if reset_happened else ""
+                cprint(f"[Active model: {session.active_model_label}{suffix}]\n", 0.4, 0.8, 1.0)
+                ensure_provider_key(session.provider)
+                return True
+            cprint(f"Invalid model number '{arg}'. Use '/models' to see valid numbers.\n", 1.0, 0.6, 0.0)
+            return True
+
+        if ":" in arg and normalize_provider(arg.split(":", 1)[0]) in PROVIDER_MODELS:
             prov, mod = arg.split(":", 1)
             norm_prov = normalize_provider(prov)
-            session.set_provider(norm_prov, mod or None)
+            if norm_prov != session.provider and session.turn_count > 0:
+                _persist_session(session, quiet=True)
+            reset_happened = session.select_model(norm_prov, mod.strip() or default_model_for_provider(norm_prov))
+            suffix = " — session reset" if reset_happened else ""
+            cprint(f"[Active model: {session.active_model_label}{suffix}]\n", 0.4, 0.8, 1.0)
             ensure_provider_key(norm_prov)
-        else:
-            session.set_model(arg)
+            return True
+
+        session.set_model(arg)
         cprint(f"[Active model: {session.active_model_label}]\n", 0.4, 0.8, 1.0)
         return True
 
