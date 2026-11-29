@@ -42,6 +42,7 @@ from api import (
     PROVIDER_MODELS,
     fetch_provider_models,
     get_api_key,
+    normalize_provider,
     set_api_key,
 )
 from engine import DEFAULT_CHECKPOINT_STEPS, TurnCallbacks, persist_session, run_turn
@@ -1558,13 +1559,14 @@ class AgentChatView(ui.View):
             ))
 
         if verb == "/help":
+            provs = "|".join(PROVIDER_MODELS)
             help_md = (
                 "**Commands** (or use the top buttons):\n"
                 "- `/self [back]` — switch to Self-Edit mode (agent repo) or return\n"
                 "- `/dir [path]` — change workspace directory (supports `@self`)\n"
                 "- `/save [name]` — save or rename current session\n"
                 "- `/resume [last|#|name]` — resume a saved session\n"
-                "- `/provider <gemini|anthropic|openai> [model]` — switch provider\n"
+                f"- `/provider <{provs}> [model]` — switch provider (`zen` aliases `opencode`)\n"
                 "- `/model <model_name|auto>` — set model\n"
                 "- `/steps [N|off]` — set checkpoint interval (default 25, or `off`)\n"
                 "- `/key <provider> [key]` — save API key to keychain\n"
@@ -1654,10 +1656,10 @@ class AgentChatView(ui.View):
             return
 
         if verb == "/provider":
-            if len(parts) < 2 or parts[1].lower() not in PROVIDER_MODELS:
+            prov = normalize_provider(parts[1]) if len(parts) >= 2 else ""
+            if not prov or prov not in PROVIDER_MODELS:
                 notice(f"Usage: /provider <{'|'.join(PROVIDER_MODELS)}> [model]", "warn")
                 return
-            prov = parts[1].lower()
             mod = parts[2] if len(parts) >= 3 else None
             if self.session.turn_count > 0:
                 persist_session(self.session)
@@ -1675,6 +1677,17 @@ class AgentChatView(ui.View):
             arg = parts[1].strip()
             if arg.lower() in ("auto", "default"):
                 self.session.set_model(None)
+            elif ":" in arg and normalize_provider(arg.split(":", 1)[0]) in PROVIDER_MODELS:
+                prov_raw, mod = arg.split(":", 1)
+                prov = normalize_provider(prov_raw)
+                if self.session.turn_count > 0:
+                    persist_session(self.session)
+                self.session.set_provider(prov, mod or None)
+                self._ui(lambda: (
+                    self._refresh_header(),
+                    self._render_session_history(initial_notice=f"Switched to {self.session.active_model_label} (fresh chat)"),
+                ))
+                return
             else:
                 self.session.set_model(arg)
             self._ui(self._refresh_header)
@@ -1682,10 +1695,10 @@ class AgentChatView(ui.View):
             return
 
         if verb == "/key":
-            if len(parts) < 2 or parts[1].lower() not in PROVIDER_MODELS:
+            prov = normalize_provider(parts[1]) if len(parts) >= 2 else ""
+            if not prov or prov not in PROVIDER_MODELS:
                 notice(f"Usage: /key <{'|'.join(PROVIDER_MODELS)}> [api_key]", "warn")
                 return
-            prov = parts[1].lower()
             raw_key = parts[2].strip() if len(parts) >= 3 else ""
             if not raw_key:
                 try:

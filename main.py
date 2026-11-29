@@ -34,6 +34,7 @@ from api import (
     cprint,
     fetch_provider_models,
     get_api_key,
+    normalize_provider,
     set_api_key,
 )
 from engine import DEFAULT_CHECKPOINT_STEPS, TurnCallbacks, run_turn
@@ -67,17 +68,18 @@ _checkpoint_steps = DEFAULT_CHECKPOINT_STEPS
 
 
 def print_help(session: AgentSession):
+    provs = "|".join(PROVIDER_MODELS)
     print("Commands:")
     print("  /self [back]                                - Switch to Self-Edit mode (agent repo) or return")
     print("  /dir [path|--pick|--mkdir <path>]           - Show or change workspace directory (supports @self)")
     print("  /save [name]                                - Save current session (auto-saves every turn)")
     print("  /resume [last|#|name|id]                    - Resume a saved session (picker if no arg)")
     print("  /sessions [delete <#|name|id>]              - List or delete saved sessions")
-    print("  /provider <gemini|anthropic|openai> [model] - Switch AI provider (starts fresh session)")
+    print(f"  /provider <{provs}> [model] - Switch AI provider (starts fresh session)")
     print("  /model <model_name|auto>                    - Set specific model or 'auto' fallback")
-    print("  /models [live|gemini|anthropic|openai]      - List default or live API models")
+    print(f"  /models [live|{provs}]      - List default or live API models")
     print("  /steps [N|off]                              - Set tool checkpoint interval (default 25, or 'off')")
-    print("  /key <gemini|anthropic|openai> [api_key]    - Save API key to keychain")
+    print(f"  /key <{provs}> [api_key]    - Save API key to keychain")
     print("  /clear                                      - Start a fresh conversation")
     print("  /help                                       - Show this help message")
     print("  quit / exit                                 - Save & exit agent")
@@ -90,7 +92,7 @@ def print_help(session: AgentSession):
 def print_models(session: AgentSession, arg: str = None):
     if arg:
         arg = arg.lower()
-        targets = list(PROVIDER_MODELS.keys()) if arg in ("live", "all", "--live") else [arg]
+        targets = list(PROVIDER_MODELS.keys()) if arg in ("live", "all", "--live") else [normalize_provider(arg)]
         for prov in targets:
             if prov not in PROVIDER_MODELS:
                 cprint(f"Unknown provider '{prov}'. Choose from: {', '.join(PROVIDER_MODELS)}", 1.0, 0.3, 0.3)
@@ -506,11 +508,11 @@ def handle_slash_command(cmd: str, session: AgentSession) -> bool:
                 1.0, 0.6, 0.0,
             )
             return True
-        target_provider = parts[1].lower()
+        target_provider = normalize_provider(parts[1])
         target_model = parts[2] if len(parts) >= 3 else None
         if target_provider not in PROVIDER_MODELS:
             cprint(
-                f"Unknown provider '{target_provider}'. Choose from: {', '.join(PROVIDER_MODELS)}\n",
+                f"Unknown provider '{parts[1]}'. Choose from: {', '.join(PROVIDER_MODELS)}\n",
                 1.0, 0.3, 0.3,
             )
             return True
@@ -531,10 +533,11 @@ def handle_slash_command(cmd: str, session: AgentSession) -> bool:
         arg = parts[1].strip()
         if arg.lower() in ("auto", "default"):
             session.set_model(None)
-        elif ":" in arg and arg.split(":", 1)[0].lower() in PROVIDER_MODELS:
+        elif ":" in arg and normalize_provider(arg.split(":", 1)[0]) in PROVIDER_MODELS:
             prov, mod = arg.split(":", 1)
-            session.set_provider(prov.lower(), mod or None)
-            ensure_provider_key(prov.lower())
+            norm_prov = normalize_provider(prov)
+            session.set_provider(norm_prov, mod or None)
+            ensure_provider_key(norm_prov)
         else:
             session.set_model(arg)
         cprint(f"[Active model: {session.active_model_label}]\n", 0.4, 0.8, 1.0)
@@ -544,10 +547,10 @@ def handle_slash_command(cmd: str, session: AgentSession) -> bool:
         if len(parts) < 2:
             cprint(f"Usage: /key <{'|'.join(PROVIDER_MODELS)}> [api_key]\n", 1.0, 0.6, 0.0)
             return True
-        target_provider = parts[1].lower()
+        target_provider = normalize_provider(parts[1])
         if target_provider not in PROVIDER_MODELS:
             cprint(
-                f"Unknown provider '{target_provider}'. Choose from: {', '.join(PROVIDER_MODELS)}\n",
+                f"Unknown provider '{parts[1]}'. Choose from: {', '.join(PROVIDER_MODELS)}\n",
                 1.0, 0.3, 0.3,
             )
             return True
@@ -673,7 +676,7 @@ def run_agent(
     if is_pythonista:
         console.set_font("Menlo", 14)
 
-    print("=== Pythonista Coding Agent (Gemini / Anthropic / OpenAI) ===")
+    print("=== Pythonista Coding Agent (Gemini / Anthropic / OpenAI / OpenCode) ===")
     print_help(session)
 
     if startup_resume:

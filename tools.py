@@ -604,11 +604,11 @@ TOOLS = BASE_TOOLS + SKILL_TOOLS
 
 
 def get_tools_for_provider(provider: str) -> list:
-    """Returns tool definitions formatted for the specified provider ('gemini', 'openai', 'anthropic')."""
+    """Returns tool definitions formatted for the specified provider ('gemini', 'openai', 'anthropic', 'opencode')."""
     provider = provider.lower()
     if provider in ("gemini", "openai"):
         return TOOLS
-    elif provider == "anthropic":
+    elif provider in ("anthropic", "opencode", "zen"):
         return [
             {
                 "name": t["name"],

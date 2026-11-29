@@ -28,6 +28,8 @@ OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 OPENAI_MODELS_URL = "https://api.openai.com/v1/models"
 ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_MODELS_URL = "https://api.anthropic.com/v1/models"
+OPENCODE_MESSAGES_URL = "https://opencode.ai/inference/anthropic/v1/messages"
+OPENCODE_MODELS_URL = "https://opencode.ai/inference/openai/v1/models"
 
 PROVIDER_MODELS = {
     "gemini": [
@@ -64,16 +66,43 @@ PROVIDER_MODELS = {
         "gpt-5.4",
         "gpt-5.4-mini",
     ],
+    "opencode": [
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "gpt-6.2-sol",
+        "gemini-4-neon",
+        "claude-haiku-5-5",
+        "gpt-6.1-sol",
+        "deepseek-v4.1-flash",
+        "kimi-k3.1-pro",
+        "glm-5.3",
+        "qwen3.8-max",
+    ],
 }
 
 # Backwards compatibility constant
 MODELS = PROVIDER_MODELS["gemini"]
 
+PROVIDER_ALIASES = {
+    "zen": "opencode",
+    "opencode-console": "opencode",
+    "opencode_console": "opencode",
+    "opencode-zen": "opencode",
+    "opencode_zen": "opencode",
+}
+
 ENV_KEY_NAMES = {
     "gemini": "GEMINI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "opencode": "OPENCODE_API_KEY",
 }
+
+
+def normalize_provider(provider: str) -> str:
+    """Normalizes a provider name and resolves aliases (e.g. 'zen' -> 'opencode')."""
+    p = (provider or "").strip().lower()
+    return PROVIDER_ALIASES.get(p, p)
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
 
@@ -88,11 +117,13 @@ def cprint(text: str, r=None, g=None, b=None):
 
 def get_api_key(provider: str, required: bool = True) -> str:
     """Fetches the API key for a provider from Pythonista keychain or environment variables."""
-    provider = provider.lower()
+    provider = normalize_provider(provider)
     key = keychain.get_password(provider, "api_key")
     if not key:
         env_var = ENV_KEY_NAMES.get(provider, f"{provider.upper()}_API_KEY")
         key = os.environ.get(env_var)
+        if not key and provider == "opencode":
+            key = os.environ.get("OPENCODE_CONSOLE_API_KEY") or os.environ.get("ZEN_API_KEY")
     if not key and required:
         raise RuntimeError(
             f"No API key found for '{provider}'. "
@@ -103,7 +134,7 @@ def get_api_key(provider: str, required: bool = True) -> str:
 
 def set_api_key(provider: str, api_key: str):
     """Stores the API key for a provider in Pythonista's keychain."""
-    provider = provider.lower()
+    provider = normalize_provider(provider)
     if provider not in PROVIDER_MODELS:
         raise ValueError(f"Unknown provider '{provider}'. Choose from: {', '.join(PROVIDER_MODELS)}")
     keychain.set_password(provider, "api_key", api_key.strip())
@@ -111,8 +142,8 @@ def set_api_key(provider: str, api_key: str):
 
 def fetch_provider_models(provider: str) -> list:
     """Queries the provider's live /models endpoint and returns a list of available model IDs."""
-    provider = provider.lower()
-    api_key = get_api_key(provider, required=True)
+    provider = normalize_provider(provider)
+    api_key = get_api_key(provider, required=(provider != "opencode"))
 
     if provider == "gemini":
         resp = requests.get(
@@ -161,6 +192,32 @@ def fetch_provider_models(provider: str) -> list:
             ):
                 models.append(mid)
         return models
+
+    elif provider == "opencode":
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        resp = requests.get(
+            OPENCODE_MODELS_URL,
+            headers=headers,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json().get("data", [])
+        # Free-tier chat models require OpenCode itself (HTTP 403 for external harnesses);
+        # filter to paid tool-capable chat models, sorted newest first.
+        paid_chat = []
+        for m in data:
+            mid = m.get("id", "")
+            if not mid or m.get("type") != "chat":
+                continue
+            cost_in = ((m.get("cost") or {}).get("text") or {}).get("input", {}).get("price")
+            if cost_in == 0 or mid.endswith("-free") or mid == "big-pickle":
+                continue
+            tools_ok = ((m.get("capabilities") or {}).get("tools") or {}).get("supported", True)
+            if not tools_ok:
+                continue
+            paid_chat.append((m.get("release_date") or "", mid))
+        paid_chat.sort(key=lambda x: x[0], reverse=True)
+        return [mid for _, mid in paid_chat]
 
     else:
         raise ValueError(f"Unknown provider '{provider}'. Choose from: {', '.join(PROVIDER_MODELS)}")
@@ -285,15 +342,15 @@ def _generate_session_id() -> str:
 
 
 class AgentSession:
-    """Manages conversation state and API calls across Gemini, Anthropic, and OpenAI."""
+    """Manages conversation state and API calls across Gemini, Anthropic, OpenAI, and OpenCode Console."""
 
     def __init__(self, provider: str = "gemini", model: str = None):
-        self.provider = provider.lower()
+        self.provider = normalize_provider(provider)
         if self.provider not in PROVIDER_MODELS:
             raise ValueError(f"Unsupported provider: {self.provider}")
         self.model = model  # If None, uses PROVIDER_MODELS[self.provider] with fallback
         self.last_interaction_id = None  # Used by Gemini stateful Interactions API / OpenAI Responses API
-        self.messages = []  # Used by Anthropic
+        self.messages = []  # Used by Anthropic / OpenCode Console (Messages API)
         self.history = []  # Provider-agnostic display transcript for resume previews
         self.session_id = _generate_session_id()
         self.name = None
@@ -343,7 +400,7 @@ class AgentSession:
         self.updated_at = now
 
     def set_provider(self, provider: str, model: str = None):
-        provider = provider.lower()
+        provider = normalize_provider(provider)
         if provider not in PROVIDER_MODELS:
             raise ValueError(
                 f"Unknown provider '{provider}'. Available: {', '.join(PROVIDER_MODELS)}"
@@ -424,7 +481,7 @@ class AgentSession:
 
     def load_from_dict(self, data: dict):
         """Restores session state in-place from a serialized session dictionary."""
-        provider = (data.get("provider") or "gemini").lower()
+        provider = normalize_provider(data.get("provider") or "gemini")
         if provider not in PROVIDER_MODELS:
             raise ValueError(f"Unsupported provider in saved session: '{provider}'")
         self.provider = provider
@@ -460,7 +517,7 @@ class AgentSession:
             else:
                 resp = self._send_gemini(user_input, sys_prompt)
 
-        elif self.provider == "anthropic":
+        elif self.provider in ("anthropic", "opencode"):
             if imgs:
                 blocks = [
                     {
@@ -545,7 +602,7 @@ class AgentSession:
                 )
             resp = self._send_gemini(func_results_input, sys_prompt, allow_tools=allow_tools)
 
-        elif self.provider == "anthropic":
+        elif self.provider in ("anthropic", "opencode"):
             blocks = []
             for r in tool_results:
                 img, summary = _split_image_result(r["result"])
@@ -643,13 +700,24 @@ class AgentSession:
         return {"text": "\n\n".join(texts), "tool_calls": tool_calls}
 
     def _call_anthropic(self, sys_prompt: str, allow_tools: bool = True) -> dict:
-        api_key = get_api_key("anthropic")
-        headers = {
-            "Content-Type": "application/json",
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-        }
-        tools = get_tools_for_provider("anthropic")
+        if self.provider == "opencode":
+            api_key = get_api_key("opencode")
+            url = OPENCODE_MESSAGES_URL
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "anthropic-version": "2023-06-01",
+                "x-opencode-session": f"ses_{self.session_id}",
+            }
+        else:
+            api_key = get_api_key("anthropic")
+            url = ANTHROPIC_MESSAGES_URL
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+            }
+        tools = get_tools_for_provider(self.provider)
 
         def build_payload(model_name: str) -> dict:
             payload = {
@@ -664,7 +732,7 @@ class AgentSession:
             return payload
 
         data = _post_with_retries(
-            url=ANTHROPIC_MESSAGES_URL,
+            url=url,
             headers=headers,
             payload_builder=build_payload,
             models=self.get_models_to_try(),

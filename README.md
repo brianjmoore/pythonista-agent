@@ -4,7 +4,7 @@ An interactive, multi-provider AI coding assistant that runs directly inside **P
 
 ## Features
 
-- **Multi-provider support** — Switch seamlessly between **Gemini** (Interactions API), **Anthropic** (Messages API), and **OpenAI** (Responses API), with automatic retry/backoff and model fallback chains.
+- **Multi-provider support** — Switch seamlessly between **Gemini** (Interactions API), **Anthropic** (Messages API), **OpenAI** (Responses API), and **OpenCode Console** (fka Zen, via the Console Anthropic Messages gateway), with automatic retry/backoff and model fallback chains.
 - **Auto-save & session resume** — Conversations automatically save after every turn (protecting against iOS backgrounding) to `~/Documents/.pythonista-agent/sessions/`, with `/save`, `/resume` (including a native Pythonista picker), and `/sessions` commands.
 - **Sandboxed workspace tools** — List directories, read/write/patch files (auto-reloading the open file in Pythonista's editor), run workspace scripts, and execute temporary Python snippets in memory.
 - **Progressive-disclosure Pythonista skills** — Includes 9 reference skills (`pythonista-core`, `pythonista-ui`, `pythonista-scene`, `pythonista-io`, `pythonista-media`, `pythonista-sensors`, `pythonista-automation`, `pythonista-objc`, `pythonista-packages`) loaded on demand so the model knows iOS/Pythonista APIs and constraints without bloating the prompt.
@@ -36,9 +36,10 @@ Start the agent and save a key for any provider using `/key`:
 /key gemini
 /key anthropic
 /key openai
+/key opencode
 ```
 
-In Pythonista, omitting the key argument opens a secure `console.password_alert` prompt and stores the key in Pythonista's `keychain` under `(provider, "api_key")`. You can also pass it inline (`/key openai sk-...`) or set environment variables (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
+In Pythonista, omitting the key argument opens a secure `console.password_alert` prompt and stores the key in Pythonista's `keychain` under `(provider, "api_key")`. You can also pass it inline (`/key openai sk-...`) or set environment variables (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`). (`zen` is accepted as an alias for `opencode`.)
 
 ## Running the Agent
 
@@ -53,10 +54,10 @@ Run `main.py` directly in Pythonista to start the interactive console session.
 | `/save [name]` | Explicitly save (and optionally name/rename) the current session. Sessions also auto-save after every turn. |
 | `/resume [last \| # \| name \| id]` | Resume a saved session and restore its provider, model, history, and workspace. With no argument, opens a native Pythonista picker (alias: `/load`). |
 | `/sessions [delete <# \| name \| id>]` | List saved sessions (most recent first) or delete a saved session. |
-| `/provider <gemini\|anthropic\|openai> [model]` | Switch AI provider (starts a fresh session). |
+| `/provider <gemini\|anthropic\|openai\|opencode> [model]` | Switch AI provider (starts a fresh session; `zen` aliases `opencode`). |
 | `/model <model_name\|auto>` | Pin a specific model or revert to `auto` fallback. Supports `provider:model` syntax. |
-| `/models [live\|gemini\|anthropic\|openai]` | List configured default fallback chains, or query live API models. |
-| `/key <gemini\|anthropic\|openai> [api_key]` | Save an API key to Pythonista's keychain. |
+| `/models [live\|gemini\|anthropic\|openai\|opencode]` | List configured default fallback chains, or query live API models. |
+| `/key <gemini\|anthropic\|openai\|opencode> [api_key]` | Save an API key to Pythonista's keychain. |
 | `/clear` | Save the current session (if non-empty) and start a fresh conversation. |
 | `/help` | Show available commands and active provider/workspace. |
 | `quit` / `exit` | Save and exit the agent. |
