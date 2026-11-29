@@ -62,6 +62,35 @@ def prepare_pil_image(
     }
 
 
+def prepare_photo_asset(asset, label: str, max_dim: int = 1600, stage=lambda _: None) -> dict:
+    """Keep the native JPEG; decode a reduced copy only for the preview."""
+    stage('Reading photo dimensions')
+    w, h = asset.pixel_width, asset.pixel_height
+    if min(w, h) <= 0:
+        raise ValueError("Photo has no image dimensions")
+    scale = min(1.0, max_dim / max(w, h))
+    size = (max(1, round(w * scale)), max(1, round(h * scale)))
+    stage('Requesting resized photo from Photos')
+    image = asset.get_ui_image(size=size, crop=False)
+    if image is None:
+        raise ValueError("Photo unavailable on this device")
+    stage('Encoding photo as JPEG')
+    jpeg = image.to_jpeg(0.85)
+    del image
+    stage('Preparing attachment preview')
+    with io.BytesIO(jpeg) as buf, Image.open(buf) as preview:
+        width, height = preview.size
+        # A rendition can have a device scale or carry orientation metadata.
+        if max(width, height) > max_dim or preview.getexif().get(274, 1) != 1:
+            preview.draft('RGB', (max_dim, max_dim))
+            return prepare_pil_image(preview, max_dim=max_dim, label=label)
+        preview.draft('RGB', (240, 240))
+        preview.thumbnail((240, 240))
+        thumb, _, _ = _encode_jpeg_b64(preview, 240, 72)
+    return {'mime_type': 'image/jpeg', 'data': base64.b64encode(jpeg).decode('ascii'),
+            'thumb_b64': thumb, 'width': width, 'height': height, 'label': label}
+
+
 def load_image_from_path(filepath: str, max_dim: int = 1600) -> dict:
     """Loads an image file from disk and prepares it for multimodal API calls."""
     with Image.open(filepath) as img:

@@ -58,7 +58,7 @@ from api import (
     set_api_key,
 )
 from engine import DEFAULT_CHECKPOINT_STEPS, TurnCallbacks, persist_session, run_turn
-from images import load_image_from_path, prepare_pil_image
+from images import load_image_from_path, prepare_photo_asset, prepare_pil_image
 from sessions import (
     delete_session,
     find_session,
@@ -1144,6 +1144,197 @@ class _ComposerDelegate:
 # Main Hybrid Chat View
 # ---------------------------------------------------------------------------
 
+def _photo_stage(stage):
+    # Native crashes and iOS memory kills bypass Python exception handlers.
+    # Keep only the latest checkpoint, with no photo or session identifiers.
+    path = os.path.expanduser('~/Documents/photo-add-stage.txt')
+    try:
+        with open(path + '.tmp', 'w', encoding='utf-8') as stream:
+            stream.write(stage + '\n')
+        os.replace(path + '.tmp', path)
+    except OSError:
+        pass  # Diagnostics must not prevent attaching an image.
+
+
+def _attachment_ui(fn):
+    # Do not post ephemeral ui.delay blocks from the attachment worker. Wait
+    # for each UI handoff before releasing its assets or issuing another one.
+    from objc_util import on_main_thread
+    on_main_thread(fn)()
+
+
+class _AttachmentMenu(ui.View):
+    """An in-view action sheet; no modal presentation or dismissal to race."""
+    def __init__(self, colors, options, choose, **kwargs):
+        super().__init__(background_color=(0, 0, 0, 0.28), **kwargs)
+        self.choose = choose
+        self.backdrop = ui.Button(action=lambda _: self._finish('Cancel'))
+        self.add_subview(self.backdrop)
+        self.card = ui.View(background_color=colors['bar_bg'], corner_radius=18)
+        self.add_subview(self.card)
+        self.heading = ui.Label(text='Attach image', font=('<system-bold>', 19), text_color=colors['text'])
+        self.cancel = ui.Button(title='Cancel', tint_color=colors['accent'],
+                                action=lambda _: self._finish('Cancel'))
+        self.card.add_subview(self.heading)
+        self.card.add_subview(self.cancel)
+        self.options = options
+        self.colors = colors
+        self.table = ui.TableView(row_height=48, background_color=colors['bar_bg'],
+                                  separator_color=colors['border'])
+        self.table.data_source = self.table.delegate = self
+        self.card.add_subview(self.table)
+
+    def tableview_number_of_rows(self, tv, section):
+        return len(self.options)
+
+    def tableview_cell_for_row(self, tv, section, row):
+        title, icon = self.options[row]
+        cell = ui.TableViewCell('default')
+        cell.background_color = self.colors['bar_bg']
+        cell.text_label.text = title
+        cell.text_label.text_color = self.colors['text']
+        cell.image_view.tint_color = self.colors['accent']
+        cell.image_view.image = ui.Image.named('iob:' + icon + '_24').with_rendering_mode(ui.RENDERING_MODE_TEMPLATE)
+        return cell
+
+    def tableview_did_select(self, tv, section, row):
+        self._finish(self.options[row][0])
+
+    def layout(self):
+        if not hasattr(self, 'table'):
+            return
+        self.backdrop.frame = self.bounds
+        w = min(400, max(1, self.width - 24))
+        header_h, bottom_pad = 56, 14
+        h = min(header_h + self.table.row_height * len(self.options) + bottom_pad,
+                max(header_h + bottom_pad, self.height - 26))
+        self.card.frame = ((self.width-w)/2, max(4, self.height-h-22), w, h)
+        self.heading.frame = (20, 4, w-112, 48)
+        self.cancel.frame = (w-78, 4, 66, 48)
+        # Native cells already inset their icons. Add just the remaining gutter
+        # so icons line up with the heading and separators stop inside the card.
+        gutter = 10
+        self.table.frame = (gutter, header_h, w-2*gutter, h-header_h-bottom_pad)
+
+    def _finish(self, title):
+        if self.choose is None:
+            return
+        choose, self.choose = self.choose, None
+        self.superview.remove_subview(self)
+        choose(title)
+
+
+class _PhotoBrowser(ui.View):
+    """Non-modal library browser. Only fetch thumbnails for the visible page."""
+    page_size = 12
+
+    def __init__(self, colors, finish, **kwargs):
+        super().__init__(background_color=colors['bg'], **kwargs)
+        self.finish = finish
+        self.assets = []
+        self.selected = {}
+        self.start = 0
+        self.revision = 0
+        self.status = ui.Label(text='Loading photos…', alignment=ui.ALIGN_CENTER,
+                               text_color=colors['text'], number_of_lines=2)
+        self.add_subview(self.status)
+        self.controls = [ui.Button(title=t, action=a) for t, a in (
+            ('Cancel', lambda s: self._close([])), ('Previous', lambda s: self._page(-1)),
+            ('Next', lambda s: self._page(1)), ('Add', lambda s: self._close(list(self.selected.values()))))]
+        for i, button in enumerate(self.controls):
+            button.enabled = i == 0
+            self.add_subview(button)
+        self.tiles = []
+        for i in range(self.page_size):
+            tile = ui.Button(hidden=True, border_color=colors['accent'],
+                             action=lambda s, i=i: self._toggle(i))
+            self.tiles.append(tile)
+            self.add_subview(tile)
+
+    def layout(self):
+        if not hasattr(self, 'tiles'):
+            return
+        w, h = self.width, self.height
+        self.status.frame = (0, 0, w, 50)
+        for i, b in enumerate(self.controls):
+            b.frame = (i*w/4, h-56, w/4, 44)
+        cell_h = max(1, (h-110)/4)
+        for i, tile in enumerate(self.tiles):
+            tile.frame = ((i%3)*w/3+2, 50+(i//3)*cell_h, max(1,w/3-4), max(1,cell_h-4))
+
+    @ui.in_background
+    def load(self):
+        try:
+            assets = photos.get_assets(media_type='image')[::-1]
+            message = 'No visible photos. Check Pythonista’s Photos access.'
+        except Exception as exc:
+            assets, message = [], f'Cannot load photos: {exc}'
+        def ready():
+            if self.finish is None:
+                return
+            self.assets = assets
+            self._page(0)
+            if not assets:
+                self.status.text = message
+        _attachment_ui(ready)
+
+    def _page(self, step):
+        self.revision += 1
+        self.start += step*self.page_size
+        page = self.assets[self.start:self.start+self.page_size]
+        self.controls[1].enabled = self.start > 0
+        self.controls[2].enabled = self.start+len(page) < len(self.assets)
+        self.status.text = f'Photos {self.start+1}–{self.start+len(page)} of {len(self.assets)}'
+        for i, tile in enumerate(self.tiles):
+            tile.hidden = i >= len(page)
+            tile.background_image = None
+            tile.title = str(self.start+i+1)
+            tile.border_width = 4 if self.start+i in self.selected else 0
+        self._load_thumbs(page, self.revision)
+
+    @ui.in_background
+    def _load_thumbs(self, page, revision):
+        for i, asset in enumerate(page):
+            if revision != self.revision:
+                return
+            try:
+                image = asset.get_ui_image(size=(144, 144), crop=True)
+            except Exception:
+                continue
+            def show(i=i, image=image):
+                if image and revision == self.revision:
+                    self.tiles[i].background_image = image
+                    self.tiles[i].title = ''
+            _attachment_ui(show)
+
+    def _toggle(self, i):
+        idx = self.start+i
+        if idx in self.selected:
+            del self.selected[idx]
+        else:
+            self.selected[idx] = self.assets[idx]
+        self.tiles[i].border_width = 4 if idx in self.selected else 0
+        self.controls[3].enabled = bool(self.selected)
+        self.controls[3].title = f'Add ({len(self.selected)})'
+
+    def _close(self, assets):
+        if self.finish is None:
+            return
+        if assets:
+            _photo_stage('Closing photo grid')
+        finish, self.finish = self.finish, None
+        self.revision += 1
+        # Drop the catalog and visible thumbnails before starting the import.
+        self.assets = []
+        self.selected.clear()
+        for tile in self.tiles:
+            tile.background_image = None
+        self.superview.remove_subview(self)
+        if assets:
+            _photo_stage('Starting photo import')
+        finish(assets)
+
+
 class AgentChatView(ui.View):
     def __init__(self, session: AgentSession, initial_resume_notice: str = None):
         super().__init__()
@@ -1609,35 +1800,60 @@ class AgentChatView(ui.View):
             self._pending_images.clear()
             self._refresh_attach_strip()
 
-    @ui.in_background
     def _tapped_attach(self, sender):
+        if not sender.enabled:
+            return
         if self._working:
-            console.hud_alert("Stop current turn first", "error", 1.0)
+            ui.in_background(console.hud_alert)("Stop current turn first", "error", 1.0)
             return
 
-        options = []
-        if _HAS_PHOTOS:
-            options.append("Photo Library")
-            options.append("Take Photo")
-        options.append("Paste from Clipboard")
-        options.append("Pick Image File")
+        # Keep the source menu in this view. A second modal can fail to
+        # present while iOS is still dismissing a modal source chooser.
+        self.input_tv.end_editing()
+        options = [('Photo Library', 'images'), ('Take Photo', 'camera')] if _HAS_PHOTOS else []
+        options += [('Paste from Clipboard', 'clipboard'), ('Pick Image File', 'folder')]
+        menu = _AttachmentMenu(self.colors, options, self._chose_attach_source, frame=self.bounds, flex='WH')
+        sender.enabled = False
+        self.add_subview(menu)
 
-        choice = dialogs.list_dialog("Attach Image", options)
-        if not choice:
-            return
+    def _chose_attach_source(self, choice):
+        if choice == "Cancel":
+            self.attach_btn.enabled = True
+        elif choice == 'Photo Library':
+            browser = _PhotoBrowser(self.colors, self._photos_chosen, frame=self.bounds, flex='WH')
+            self.add_subview(browser)
+            browser.load()
+        else:
+            self._pick_attachment(choice)
 
+    def _photos_chosen(self, assets):
+        if assets:
+            self._pick_attachment('Photo Library', assets)
+        else:
+            self.attach_btn.enabled = True
+
+    @ui.in_background
+    def _pick_attachment(self, choice, assets=()):
         new_images = []
+        def finish():
+            if self._closed:
+                return
+            try:
+                if new_images:
+                    if choice == 'Photo Library':
+                        _photo_stage('Displaying attachment preview')
+                    self._pending_images.extend(new_images)
+                    self._refresh_attach_strip()
+                    if choice == 'Photo Library':
+                        _photo_stage('Attachment preview displayed')
+            finally:
+                self.attach_btn.enabled = True
+
         try:
             if choice == "Photo Library":
-                picked = photos.pick_asset(title="Select Image(s)", multi=True)
-                if not picked:
-                    return
-                assets = picked if isinstance(picked, list) else [picked]
                 console.show_activity()
                 for idx, asset in enumerate(assets):
-                    pil_img = asset.get_image()
-                    if pil_img is not None:
-                        new_images.append(prepare_pil_image(pil_img, label=f"photo_{idx + 1}.jpg"))
+                    new_images.append(prepare_photo_asset(asset, label=f"photo_{idx + 1}.jpg", stage=_photo_stage))
 
             elif choice == "Take Photo":
                 pil_img = photos.capture_image()
@@ -1661,19 +1877,15 @@ class AgentChatView(ui.View):
                 console.show_activity()
                 new_images.append(load_image_from_path(path))
         except Exception as e:
+            new_images.clear()
             console.hud_alert(f"Image error: {str(e)[:36]}", "error", 1.5)
-            return
         finally:
             try:
                 console.hide_activity()
-            except Exception:
-                pass
-
-        if new_images:
-            def _add():
-                self._pending_images.extend(new_images)
-                self._refresh_attach_strip()
-            self._ui(_add)
+            finally:
+                if choice == 'Photo Library' and new_images:
+                    _photo_stage('Waiting to display attachments')
+                _attachment_ui(finish)
 
     # --- Sending / Running Turns ---
 
