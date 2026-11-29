@@ -248,24 +248,76 @@ def _format_tool_result_html(name: str, result, is_error: bool) -> str:
     return f"<pre class='tool-pre'>{html.escape(str(result)[:1500])}</pre>"
 
 
+_TOOL_SHORT_VERBS = {
+    "read_local_file": "read",
+    "write_local_file": "write",
+    "patch_local_file": "patch",
+    "run_python_script": "run",
+    "run_python_code": "python",
+    "list_directory": "ls",
+    "read_image": "image",
+    "read_skill": "skill",
+    "list_skill_files": "skills",
+}
+
+
 def _tool_summary_label(name: str, args: dict) -> tuple:
-    """Returns (display_title, openable_filepath_or_None)."""
+    """Returns (display_html, openable_filepath_or_None)."""
+    verb = _TOOL_SHORT_VERBS.get(name, name)
     if not isinstance(args, dict):
-        return name, None
+        return f"<span class='tool-verb'>{html.escape(verb)}</span>", None
+
     fp = args.get("filepath")
+    target = None
+    open_fp = None
     if fp and name in ("read_local_file", "write_local_file", "patch_local_file", "run_python_script"):
-        return f"{name} · {fp}", fp
-    if fp and name == "read_image":
-        return f"read_image · {fp}", None
-    if name == "list_directory":
-        dp = args.get("dirpath", ".")
-        return f"list_directory · {dp}", None
-    if name == "read_skill":
-        return f"read_skill · {args.get('path', '')}", None
-    if name == "list_skill_files":
-        sk = args.get("skill") or "all"
-        return f"list_skill_files · {sk}", None
-    return name, None
+        target = fp
+        open_fp = fp
+    elif fp and name == "read_image":
+        target = fp
+    elif name == "list_directory":
+        target = args.get("dirpath", ".")
+    elif name == "read_skill":
+        target = args.get("path", "")
+    elif name == "list_skill_files":
+        target = args.get("skill") or "all"
+
+    if target:
+        title_html = (
+            f"<span class='tool-verb'>{html.escape(verb)}</span>"
+            f"<span class='tool-sep'> · </span>"
+            f"<span class='tool-target'>{html.escape(str(target))}</span>"
+        )
+    else:
+        title_html = f"<span class='tool-verb'>{html.escape(verb)}</span>"
+    return title_html, open_fp
+
+
+def _format_model_pill_label(session: AgentSession) -> str:
+    """Compact, readable model label for the top pill without redundant provider prefixes."""
+    prov = session.provider
+    is_auto = not bool(session.model)
+    model = session.model or PROVIDER_MODELS[prov][0]
+
+    if prov == "gemini" and model.startswith("gemini"):
+        base = model
+    elif prov == "anthropic" and model.startswith("claude"):
+        base = model
+    elif prov == "openai" and (
+        model.startswith("gpt")
+        or model.startswith("o1")
+        or model.startswith("o3")
+        or model.startswith("o4")
+    ):
+        base = model
+    elif prov == "opencode":
+        base = f"zen · {model.split('/', 1)[-1]}"
+    elif prov == "openrouter":
+        base = f"OR · {model.split('/', 1)[-1]}"
+    else:
+        base = f"{prov} · {model}"
+
+    return f"{base} · auto" if is_auto else base
 
 
 def build_shell_html(dark: bool) -> str:
@@ -482,9 +534,21 @@ def build_shell_html(dark: bool) -> str:
   }}
   .tool-title {{
     flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }}
+  .tool-verb {{
+    color: {c['muted']};
+  }}
+  .tool-sep {{
+    color: {c['muted']};
+    opacity: 0.55;
+  }}
+  .tool-target {{
+    color: {c['text']};
+    font-weight: 500;
   }}
   .tool-meta {{
     font-size: 11px;
@@ -704,7 +768,7 @@ def build_shell_html(dark: bool) -> str:
       dot.className = 'tool-dot ' + (ok ? 'ok' : 'err');
     }}
     if (meta) {{
-      meta.textContent = (ok ? 'done · ' : 'error · ') + durationText;
+      meta.textContent = ok ? durationText : ('err · ' + durationText);
     }}
     if (body && resultHtml) {{
       var resDiv = document.createElement('div');
@@ -885,14 +949,14 @@ class AgentChatView(ui.View):
         self._pending_images = []
         self._closed = False
 
-        # Title-bar items
+        # Title-bar items (matching 24pt vector icons for crisp, even proportions)
         self.left_button_items = [
-            ui.ButtonItem(title="✕", action=self._close_app),
+            ui.ButtonItem(image=ui.Image.named("iob:close_24"), action=self._close_app),
             ui.ButtonItem(title="Sessions", action=self._open_sessions),
         ]
         self.right_button_items = [
-            ui.ButtonItem(title="•••", action=self._open_menu),
-            ui.ButtonItem(title="+", action=self._new_chat),
+            ui.ButtonItem(image=ui.Image.named("iob:more_24"), action=self._open_menu),
+            ui.ButtonItem(image=ui.Image.named("iob:plus_24"), action=self._new_chat),
         ]
 
         # Context header bar (Model pill | Workspace pill | Spinner)
@@ -904,14 +968,18 @@ class AgentChatView(ui.View):
             font=("<system-bold>", 12),
             tint_color=self.colors["accent"],
             background_color=self.colors["pill_bg"],
-            corner_radius=7,
+            border_color=self.colors["border"],
+            border_width=1,
+            corner_radius=8,
             action=self._pick_provider_or_model,
         )
         self.ws_btn = ui.Button(
             font=("<system>", 12),
             tint_color=self.colors["text"],
             background_color=self.colors["pill_bg"],
-            corner_radius=7,
+            border_color=self.colors["border"],
+            border_width=1,
+            corner_radius=8,
             action=self._pick_workspace,
         )
         self.spinner = ui.ActivityIndicator(
@@ -946,9 +1014,8 @@ class AgentChatView(ui.View):
         )
 
         self.attach_btn = ui.Button(
-            title="📎",
-            font=("<system>", 18),
-            tint_color=self.colors["accent"],
+            image=ui.Image.named("iob:paperclip_24"),
+            tint_color=self.colors["muted"],
             background_color=self.colors["pill_bg"],
             border_color=self.colors["border"],
             border_width=1,
@@ -1023,20 +1090,33 @@ class AgentChatView(ui.View):
         if w <= 0 or h <= 0:
             return
 
-        ctx_h = 38
+        ctx_h = 40
         self.ctx_bar.frame = (0, 0, w, ctx_h)
         self.ctx_border.frame = (0, ctx_h - 0.5, w, 0.5)
 
         spin_w = 24 if self._working else 0
         pad = 8
-        avail = max(40, w - pad * 3 - (spin_w + (6 if spin_w else 0)))
-        model_w = min(max(115, avail * 0.42), 210)
-        ws_w = max(60, avail - model_w)
+        gap = 8
+        avail = max(80, w - pad * 2 - gap - (spin_w + (6 if spin_w else 0)))
 
-        self.model_btn.frame = (pad, 6, model_w, 26)
-        self.ws_btn.frame = (pad + model_w + pad, 6, ws_w, 26)
+        need_m = ui.measure_string(self.model_btn.title or "", font=self.model_btn.font)[0] + 22
+        need_w = ui.measure_string(self.ws_btn.title or "", font=self.ws_btn.font)[0] + 22
+
+        if need_m + need_w <= avail:
+            extra = avail - (need_m + need_w)
+            model_w = need_m + extra * 0.55
+            ws_w = avail - model_w
+        else:
+            min_m = min(110.0, avail * 0.45)
+            min_w = min(90.0, avail * 0.35)
+            total_need = max(1.0, need_m + need_w)
+            model_w = max(min_m, min(avail - min_w, avail * (need_m / total_need)))
+            ws_w = max(60.0, avail - model_w)
+
+        self.model_btn.frame = (pad, 6, model_w, 28)
+        self.ws_btn.frame = (pad + model_w + gap, 6, ws_w, 28)
         if self._working:
-            self.spinner.frame = (w - pad - 22, 7, 22, 22)
+            self.spinner.frame = (w - pad - 22, 9, 22, 22)
 
         bottom_safe = 0.0 if self._kb_height > 0 else self._get_bottom_safe_inset()
         strip_h = 58.0 if self._pending_images else 0.0
@@ -1059,7 +1139,7 @@ class AgentChatView(ui.View):
         tv_w = max(80, w - tv_x - pad - btn_w - 6)
         self.attach_btn.frame = (pad, input_y + self._composer_height - 38, attach_w, 38)
         self.input_tv.frame = (tv_x, input_y, tv_w, self._composer_height)
-        self.placeholder_lbl.frame = (tv_x + 7, input_y, tv_w - 14, 34)
+        self.placeholder_lbl.frame = (tv_x + 7, input_y, tv_w - 14, 38)
         self.send_btn.frame = (tv_x + tv_w + 6, input_y + self._composer_height - 38, btn_w, 38)
 
         if not self._html_loaded and self.webview.width > 100:
@@ -1130,13 +1210,9 @@ class AgentChatView(ui.View):
     # --- Header & Composer Helpers ---
 
     def _refresh_header(self):
-        title = self.session.display_title
-        if len(title) > 22:
-            title = title[:21] + "…"
-        self.name = title or "Agent"
-        model_label = self.session.active_model_label
-        if len(model_label) > 24:
-            model_label = model_label[:23] + "…"
+        title = (self.session.display_title or "Agent").strip()
+        self.name = title
+        model_label = _format_model_pill_label(self.session)
         self.model_btn.title = f"{model_label} ▾"
 
         if is_self_edit_mode():
@@ -1156,7 +1232,11 @@ class AgentChatView(ui.View):
             self.ws_btn.title = f"{ws_label} ▾"
             self.ws_btn.font = ("<system>", 12)
             self.ws_btn.tint_color = self.colors["text"]
-            self.ws_btn.border_width = 0
+            self.ws_btn.border_color = self.colors["border"]
+            self.ws_btn.border_width = 1
+
+        if self.width > 0:
+            self.layout()
 
     def _on_composer_changed(self):
         txt = self.input_tv.text or ""
@@ -1446,10 +1526,10 @@ class AgentChatView(ui.View):
                 view._ui(lambda h=asst_html: view._eval_js(f"window.appendAssistant({json.dumps(h)});"))
 
             def on_tool_start(self, call_id: str, name: str, args: dict):
-                title, open_fp = _tool_summary_label(name, args)
+                title_html, open_fp = _tool_summary_label(name, args)
                 args_html = _format_tool_args_html(name, args)
                 view._ui(
-                    lambda cid=call_id, t=html.escape(title), ah=args_html, op=open_fp: view._eval_js(
+                    lambda cid=call_id, t=title_html, ah=args_html, op=open_fp: view._eval_js(
                         f"window.appendToolStart({json.dumps(cid)}, {json.dumps(t)}, {json.dumps(ah)}, {json.dumps(op)});"
                     )
                 )
@@ -2043,6 +2123,9 @@ class _AgentContainerView(ui.View):
         self.name = "Pythonista Agent"
         self.background_color = chat_view.background_color
         self.nav = ui.NavigationView(chat_view)
+        self.nav.bar_tint_color = chat_view.colors["bar_bg"]
+        self.nav.title_color = chat_view.colors["text"]
+        self.nav.tint_color = chat_view.colors["accent"]
         self.nav.frame = self.bounds
         self.nav.flex = "WH"
         self.add_subview(self.nav)
