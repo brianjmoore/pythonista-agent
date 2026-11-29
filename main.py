@@ -28,6 +28,12 @@ importlib.reload(_api_mod)
 importlib.reload(_sessions_mod)
 importlib.reload(_engine_mod)
 
+# Pythonista keeps imported siblings alive between launches.
+for _name in ('recovery', 'recover_session'):
+    if _name in sys.modules:
+        importlib.reload(sys.modules[_name])
+from recover_session import startup_recovery
+
 from api import (
     AgentSession,
     MODEL_CATALOG,
@@ -742,7 +748,12 @@ def run_agent(
     print("=== Pythonista Coding Agent (Gemini / Anthropic / OpenAI / OpenCode / OpenRouter) ===")
     print_help(session)
 
-    if startup_resume:
+    data, recovery_notice = startup_recovery(startup_resume, startup_dir)
+    if recovery_notice:
+        print(recovery_notice)
+    if data:
+        _apply_resumed_session(session, data)
+    elif startup_resume:
         handle_resume_command(startup_resume, session)
     else:
         saved = list_sessions(limit=1)

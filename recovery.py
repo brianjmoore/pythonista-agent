@@ -15,11 +15,14 @@ class Journal:
         directory = recovery_dir()
         directory.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
-        self.path = directory / f'{stamp}-{uuid4().hex[:8]}.jsonl'
+        self.path = directory / f'{stamp}-{uuid4().hex[:8]}.pending.jsonl'
         self.record('turn', session=session.session_id, provider=session.provider,
                     model=session.model, history=session.history, prompt=prompt,
                     images=[{'label': i.get('label', 'image'), 'mime_type': i.get('mime_type'),
                              'thumb_b64': i.get('thumb_b64') or i.get('data', '')} for i in images or []])
+
+    def finish(self, state):
+        self.path = mark_journal(self.path, state)
 
     def record(self, event, **fields):
         try:
@@ -30,6 +33,13 @@ class Journal:
                 os.fsync(stream.fileno())
         except Exception as exc:
             raise RuntimeError(f'Recovery write failed ({self.path}): {exc}. Stopping turn.') from exc
+
+
+def mark_journal(path, state):
+    """Rename atomically; keep all transcripts available for manual recovery."""
+    if state not in ('saved', 'cancelled', 'recovered') or not path.name.endswith('.pending.jsonl'):
+        raise ValueError('Invalid recovery state transition')
+    return path.rename(path.with_name(path.name.removesuffix('.pending.jsonl') + f'.{state}.jsonl'))
 
 
 def read_transcript(path):

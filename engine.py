@@ -195,6 +195,8 @@ def run_turn(
 
         if _is_cancelled(cancel_event):
             session.restore(turn_snapshot)
+            if journal:
+                journal.finish("cancelled")
             cb.on_cancelled()
             return False
 
@@ -209,6 +211,8 @@ def run_turn(
                 journal.record('response', text=text, calls=parsed_calls)
             if _is_cancelled(cancel_event):
                 session.restore(turn_snapshot)
+                if journal:
+                    journal.finish("cancelled")
                 cb.on_cancelled()
                 return False
 
@@ -255,6 +259,8 @@ def run_turn(
 
                 if _is_cancelled(cancel_event) or action == "stop":
                     session.restore(turn_snapshot)
+                    if journal:
+                        journal.finish("cancelled")
                     cb.on_cancelled()
                     return False
 
@@ -297,6 +303,8 @@ def run_turn(
             for call_id, fname, fargs in parsed_calls:
                 if _is_cancelled(cancel_event):
                     session.restore(turn_snapshot)
+                    if journal:
+                        journal.finish("cancelled")
                     cb.on_cancelled()
                     return False
 
@@ -345,16 +353,37 @@ def run_turn(
 
             if _is_cancelled(cancel_event):
                 session.restore(turn_snapshot)
+                if journal:
+                    journal.finish("cancelled")
                 cb.on_cancelled()
                 return False
 
             cb.on_status(f"Calling model (step {step_count + 1})...")
             response = session.send_tool_results(tool_results, sys_prompt)
 
-        if session.turn_count > 0:
+        turns = session.turn_count
+        if turns > 0:
+            if journal:
+                session.saved_turn_journal = journal.path.name
             saved_ok, save_err = persist_session(session)
             if not saved_ok:
                 cb.on_warning(f"Auto-save failed: {save_err}" + (f". Recovery transcript: {journal.path}" if journal else ""))
+            elif journal:
+                try:
+                    journal.finish('saved')
+                except OSError as exc:
+                    cb.on_warning(f'Turn saved, but recovery marker was not updated: {exc}')
+            if saved_ok and turns % 3 == 2 and not _is_cancelled(cancel_event):
+                # Save the answer first: iOS may suspend us during this optional request.
+                cb.on_status("Updating session title and status...")
+                try:
+                    session.refresh_summary()
+                except Exception:
+                    cb.on_warning("Couldn't refresh the session summary; keeping the previous label.")
+                else:
+                    saved_ok, save_err = persist_session(session)
+                    if not saved_ok:
+                        cb.on_warning(f"Turn saved, but the new session summary wasn't saved: {save_err}")
 
         ok = True
         return True

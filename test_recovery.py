@@ -87,6 +87,53 @@ class RecoveryTest(unittest.TestCase):
         tool.assert_not_called()
         cb.on_error.assert_called_once()
 
+    def test_automatic_recovery_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            saved = root / 'sessions'
+            api = load(ROOT / 'api.py')
+            sessions = load(ROOT / 'sessions.py')
+            with patch.object(recovery, 'recovery_dir', return_value=root), patch.dict(
+                    sys.modules, {'api': api, 'sessions': sessions}):
+                importer = load(ROOT / 'recover_session.py')
+                source = api.AgentSession()
+                original = Path(sessions.save_session(source, sessions_dir=saved))
+                before = original.read_bytes()
+                journal = recovery.Journal(source, 'Repair', [])
+                journal.record('response', text='', calls=[('x', 'edit', {})])
+                journal.record('start', id='x')
+                self.assertEqual(importer.startup_recovery('other'), (None, None))
+                # Simulate a second crash after the imported session was saved.
+                with patch.object(importer, 'mark_journal', side_effect=OSError('interruption')):
+                    _, warning = importer.startup_recovery(sessions_dir=saved)
+                    self.assertIn('could not finish', warning)
+                data, notice = importer.startup_recovery(sessions_dir=saved)
+                self.assertIn('unknown', notice)
+                self.assertNotEqual(source.session_id, data['id'])
+                self.assertTrue(data['recovered_context_pending'])
+                self.assertEqual(original.read_bytes(), before)
+                self.assertEqual(importer.startup_recovery(sessions_dir=saved), (None, None))
+                self.assertEqual(len(list(saved.glob('*.json'))), 2)
+
+    def test_clean_save_and_legacy_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            saved = root / 'sessions'
+            sessions = load(ROOT / 'sessions.py')
+            with patch.object(recovery, 'recovery_dir', return_value=root), patch.dict(sys.modules, {'sessions': sessions}):
+                importer = load(ROOT / 'recover_session.py')
+                (root / 'legacy.jsonl').write_text('old journal', encoding='utf-8')
+                self.assertEqual(importer.startup_recovery(sessions_dir=saved), (None, None))
+                source = load(ROOT / 'api.py').AgentSession()
+                j = recovery.Journal(source, 'done', [])
+                source.saved_turn_journal = j.path.name
+                sessions.save_session(source, sessions_dir=saved)  # crash before journal rename
+                data, notice = importer.startup_recovery(sessions_dir=saved)
+                self.assertIsNone(notice)
+                self.assertEqual(source.session_id, data['id'])
+                self.assertEqual(importer.startup_recovery(sessions_dir=saved), (None, None))
+                self.assertEqual(len(list(saved.glob('*.json'))), 1)
+
     def test_interrupted_call(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(recovery, 'recovery_dir', return_value=Path(temp)):
             session = Mock(session_id='test', model='test', provider='gemini', history=[])

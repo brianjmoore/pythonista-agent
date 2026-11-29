@@ -37,6 +37,12 @@ try:
 except ImportError:
     _HAS_OBJC = False
 
+# Pythonista keeps imported siblings alive between launches.
+for _name in ('recovery', 'recover_session'):
+    if _name in sys.modules:
+        importlib.reload(sys.modules[_name])
+from recover_session import startup_recovery
+
 from api import (
     AgentSession,
     MODEL_CATALOG,
@@ -853,7 +859,7 @@ class SessionsListView(ui.View):
 
         self.table = ui.TableView(frame=self.bounds, flex="WH")
         self.table.background_color = self.colors["bg"]
-        self.table.row_height = 60
+        self.table.row_height = 72
         self.table.data_source = self
         self.table.delegate = self
         self.add_subview(self.table)
@@ -886,6 +892,9 @@ class SessionsListView(ui.View):
         ws = meta.get("workspace_label") or ""
         prov = meta.get("provider", "gemini")
         cell.detail_text_label.text = f"{prov} · {turn_label} · {when}" + (f" · {ws}" if ws else "")
+        if meta.get("status_line"):
+            cell.detail_text_label.number_of_lines = 2
+            cell.detail_text_label.text = meta["status_line"] + "\n" + cell.detail_text_label.text
         cell.detail_text_label.text_color = self.colors["muted"]
         cell.detail_text_label.font = ("<system>", 12)
         cell.accessory_type = "checkmark" if is_current else "disclosure_indicator"
@@ -1195,6 +1204,8 @@ class AgentChatView(ui.View):
             ),
             hides_when_stopped=True,
         )
+        self.summary_label = ui.Label(font=("<system>", 12), text_color=self.colors["muted"])
+        self.ctx_bar.add_subview(self.summary_label)
         self.ctx_bar.add_subview(self.model_btn)
         self.ctx_bar.add_subview(self.ws_btn)
         self.ctx_bar.add_subview(self.spinner)
@@ -1295,7 +1306,8 @@ class AgentChatView(ui.View):
         if w <= 0 or h <= 0:
             return
 
-        ctx_h = 40
+        ctx_h = 60 if self.summary_label.text else 40
+        self.summary_label.frame = (8, 37, max(0, w - 16), 19)
         self.ctx_bar.frame = (0, 0, w, ctx_h)
         self.ctx_border.frame = (0, ctx_h - 0.5, w, 0.5)
 
@@ -1417,6 +1429,7 @@ class AgentChatView(ui.View):
     def _refresh_header(self):
         title = (self.session.display_title or "Agent").strip()
         self.name = title
+        self.summary_label.text = self.session.status_line
         model_label = _format_model_pill_label(self.session)
         self.model_btn.title = f"{model_label} ▾"
 
@@ -2323,9 +2336,9 @@ def launch_ui(
         except OSError:
             pass
 
+    data, recovery_notice = startup_recovery(resume, initial_dir)
     resume_notice = None
-    if resume:
-        data = None
+    if resume and data is None:
         if resume in ("--pick", "-p", "pick"):
             saved = list_sessions()
             if saved:
@@ -2343,12 +2356,15 @@ def launch_ui(
         else:
             data = find_session(resume)
 
-        if data:
-            session.load_from_dict(data)
-            _, _, ws_warn = restore_session_workspace(data)
-            ws_part = f" · {format_workspace_path()}"
-            warn_part = f" ({ws_warn})" if ws_warn else ""
-            resume_notice = f"Resumed '{session.display_title}'{ws_part}{warn_part}"
+    if data:
+        session.load_from_dict(data)
+        _, _, ws_warn = restore_session_workspace(data)
+        ws_part = f" · {format_workspace_path()}"
+        warn_part = f" ({ws_warn})" if ws_warn else ""
+        resume_notice = f"Resumed '{session.display_title}'{ws_part}{warn_part}"
+
+    if recovery_notice:
+        resume_notice = recovery_notice + (' ' + resume_notice if resume_notice else '')
 
     chat_view = AgentChatView(session, initial_resume_notice=resume_notice)
     container = _AgentContainerView(chat_view)

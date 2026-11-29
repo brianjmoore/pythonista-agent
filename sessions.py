@@ -62,6 +62,8 @@ def save_session(
             for key in ("workspace_rel_agent", "workspace_rel_docs", "workspace_rel_local"):
                 if meta.get(key) is not None:
                     payload[key] = meta[key]
+    if getattr(session, 'saved_turn_journal', None):
+        payload['saved_turn_journal'] = session.saved_turn_journal
     filepath = _session_path(session.session_id, sessions_dir=sessions_dir)
     tmp_path = f"{filepath}.tmp"
 
@@ -114,6 +116,7 @@ def list_sessions(sessions_dir: str = None, limit: int = None) -> list:
             {
                 "id": data.get("id") or os.path.splitext(entry)[0],
                 "name": data.get("name"),
+                "status_line": data.get("status_line") or "",
                 "title": data.get("title") or data.get("name") or os.path.splitext(entry)[0],
                 "provider": data.get("provider", "gemini"),
                 "model": data.get("model"),
@@ -234,4 +237,5 @@ def format_session_summary(meta: dict, index: int = None) -> str:
     when = format_relative_time(meta.get("updated_at"))
     ws = meta.get("workspace_label") or ""
     ws_part = f" | {ws}" if ws else ""
-    return f"{prefix}{title} ({prov}, {turn_label}, {when}{ws_part})"
+    status = meta.get("status_line")
+    return f"{prefix}{title} ({prov}, {turn_label}, {when}{ws_part})" + (f"\n    {status}" if status else "")
