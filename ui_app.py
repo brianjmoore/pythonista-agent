@@ -656,7 +656,7 @@ def build_shell_html(dark: bool) -> str:
 </head>
 <body>
 <div id="chat"></div>
-<div id="working-bar"><span class="tool-dot running"></span><span id="working-text">Thinking...</span></div>
+<div id="working-bar"><span class="tool-dot running"></span><span id="working-text">Processing...</span></div>
 
 <script>
   window.__codeBlocks = [];
@@ -795,7 +795,7 @@ def build_shell_html(dark: bool) -> str:
     var bar = document.getElementById('working-bar');
     var lbl = document.getElementById('working-text');
     if (active) {{
-      lbl.textContent = text || 'Thinking...';
+      lbl.textContent = text || 'Processing...';
       bar.classList.add('active');
       scrollToBottom(false);
     }} else {{
@@ -1461,7 +1461,7 @@ class AgentChatView(ui.View):
             self.spinner.start()
             self.send_btn.title = "Stop"
             self.send_btn.background_color = self.colors["danger"]
-            self._eval_js(f"window.setWorking(true, {json.dumps(status or 'Thinking...')});")
+            self._eval_js(f"window.setWorking(true, {json.dumps(status or 'Processing...')});")
         else:
             self.spinner.stop()
             self.send_btn.title = "Send"
@@ -1717,7 +1717,7 @@ class AgentChatView(ui.View):
 
         cancel_ev = threading.Event()
         self._cancel_event = cancel_ev
-        self._set_working(True, f"Thinking ({self.session.active_model_label})...")
+        self._set_working(True, f"Calling model ({self.session.active_model_label})...")
 
         view = self
 

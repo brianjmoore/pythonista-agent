@@ -189,7 +189,7 @@ def run_turn(
 
     try:
         sys_prompt = build_system_prompt()
-        cb.on_status(f"Thinking ({session.active_model_label})...")
+        cb.on_status(f"Calling model ({session.active_model_label})...")
 
         if _is_cancelled(cancel_event):
             session.restore(turn_snapshot)
@@ -243,7 +243,7 @@ def run_turn(
                 )
             elif next_checkpoint is not None and step_count >= next_checkpoint:
                 pause_reason = "checkpoint"
-                pause_detail = f"Completed {step_count} tool rounds and the model wants to continue."
+                pause_detail = f"Completed {step_count} tool rounds. More tool calls are pending."
 
             if pause_reason:
                 next_chunk = chunk_size or DEFAULT_CHECKPOINT_STEPS
@@ -339,7 +339,7 @@ def run_turn(
                 cb.on_cancelled()
                 return False
 
-            cb.on_status(f"Thinking (step {step_count + 1})...")
+            cb.on_status(f"Calling model (step {step_count + 1})...")
             response = session.send_tool_results(tool_results, sys_prompt)
 
         if session.turn_count > 0:
